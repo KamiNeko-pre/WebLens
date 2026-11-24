@@ -247,3 +247,160 @@ func TestApplyRecordQueriesMultiView(t *testing.T) {
 		t.Fatal("expected error when exceeding MaxMCPMultiQueries")
 	}
 }
+
+func TestSearchEvidenceVersionStampedCacheInvalidation(t *testing.T) {
+	db := testdb.Open(t)
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(db, t.TempDir())
+	ctx := context.Background()
+
+	// Seed snapshot 1 via DB directly (simulating another worker process).
+	if err := db.Create(&SnapshotBlob{
+		SnapshotRef:  "snap_v1_aaa",
+		SourceID:     "src_bm25",
+		JobID:        10,
+		SourceURL:    "https://example.com/v1",
+		Title:        "Release v1.0",
+		PlainExcerpt: "Initial etcd v1.0 release notes",
+		FetchedAt:    time.Now().Add(-time.Minute),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	page1, err := store.SearchEvidence(ctx, []string{"src_bm25"}, "v1.0", "", "", 5, "http://127.0.0.1:8080")
+	if err != nil || page1.Total != 1 || page1.Entries[0].SnapshotRef != "snap_v1_aaa" {
+		t.Fatalf("first SearchEvidence failed: %+v err=%v", page1, err)
+	}
+	// Verify second query hits cached LexicalIndex (same pointer).
+	store.bm25Mu.RLock()
+	cachedBefore := store.bm25Cache["src_bm25"]
+	store.bm25Mu.RUnlock()
+	if cachedBefore == nil {
+		t.Fatal("expected bm25Cache entry to be populated")
+	}
+	page1Again, err := store.SearchEvidence(ctx, []string{"src_bm25"}, "v1.0", "", "", 5, "http://127.0.0.1:8080")
+	if err != nil || page1Again.Total != 1 {
+		t.Fatalf("cached SearchEvidence failed: %+v err=%v", page1Again, err)
+	}
+	store.bm25Mu.RLock()
+	cachedAfterHit := store.bm25Cache["src_bm25"]
+	store.bm25Mu.RUnlock()
+	if cachedAfterHit != cachedBefore {
+		t.Fatal("expected repeated SearchEvidence to reuse cached LexicalIndex pointer")
+	}
+
+	// Simulate cross-process write of a new snapshot without calling InvalidateSourceCache.
+	if err := db.Create(&SnapshotBlob{
+		SnapshotRef:  "snap_v2_bbb",
+		SourceID:     "src_bm25",
+		JobID:        11,
+		SourceURL:    "https://example.com/v2",
+		Title:        "Release v2.5",
+		PlainExcerpt: "Critical consensus raft v2.5 upgrade notes",
+		FetchedAt:    time.Now(),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	page2, err := store.SearchEvidence(ctx, []string{"src_bm25"}, "v2.5", "", "", 5, "http://127.0.0.1:8080")
+	if err != nil || page2.Total != 1 || page2.Entries[0].SnapshotRef != "snap_v2_bbb" {
+		t.Fatalf("expected stamp invalidation to index newly added snapshot, got %+v err=%v", page2, err)
+	}
+	store.bm25Mu.RLock()
+	cachedAfterReload := store.bm25Cache["src_bm25"]
+	store.bm25Mu.RUnlock()
+	if cachedAfterReload == cachedBefore {
+		t.Fatal("expected bm25Cache entry to be rebuilt after snapshot stamp changed")
+	}
+}
+
+func TestMultiResponseProvenanceAndGzipIntegrity(t *testing.T) {
+	db := testdb.Open(t)
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	snapDir := t.TempDir()
+	store := NewStore(db, snapDir)
+	ctx := context.Background()
+
+	_, schema, err := contract.NormalizeOutputSchema([]byte(`{
+		"entity_keys": ["id"],
+		"fields": [
+			{"name":"id","type":"string","required":true},
+			{"name":"title","type":"string","required":true}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ev1 := acquisition.Response{
+		Body:    `<html><title>Page 1</title><body>Page 1 body content</body></html>`,
+		Receipt: acquisition.Receipt{RequestedURL: "https://jobs.test/list?page=1", URL: "https://jobs.test/list?page=1", Status: 200, FetchedAt: time.Now().UTC()},
+	}
+	ev2 := acquisition.Response{
+		Body:    `<html><title>Page 2</title><body>Page 2 body content</body></html>`,
+		Receipt: acquisition.Receipt{RequestedURL: "https://jobs.test/list?page=2", URL: "https://jobs.test/list?page=2", Status: 200, FetchedAt: time.Now().UTC()},
+	}
+	recs := []map[string]any{
+		{"id": "j1", "title": "Job 1", "source_url": "https://jobs.test/detail/1", "_evidence_url": "https://jobs.test/list?page=1"},
+		{"id": "j2", "title": "Job 2", "source_url": "https://jobs.test/list?page=2"},
+		{"id": "j3", "title": "Job 3 Ambiguous", "source_url": "https://jobs.test/detail/unfetched"},
+	}
+
+	res, err := store.IngestBatchTx(ctx, db, IngestInput{
+		SourceID: "prov_src", ConnectorVersion: 1, JobID: 101, OutputSchema: schema, Records: recs, Evidence: []acquisition.Response{ev1, ev2},
+	})
+	if err != nil || res.SavedRows != 3 || res.MatchedRows != 3 || len(res.SnapshotRefs) != 2 {
+		t.Fatalf("IngestBatchTx multi-page provenance failed: res=%+v err=%v", res, err)
+	}
+
+	// Verify gzip files are already synchronously persisted on disk before IngestBatchTx returns.
+	ref1, ref2 := res.SnapshotRefs[0], res.SnapshotRefs[1]
+	gz1Path := filepath.Join(snapDir, ref1[:2], ref1+".gz")
+	if _, err := os.Stat(gz1Path); err != nil {
+		t.Fatalf("expected synchronous gzip persistence before commit, got %v", err)
+	}
+
+	page, err := store.DeliverRecordsPage(ctx, "prov_src", 101, "", DefaultMCPResponseMaxBytes, 20, "http://127.0.0.1:8080")
+	if err != nil || page.Returned != 3 {
+		t.Fatalf("DeliverRecordsPage failed: %+v err=%v", page, err)
+	}
+	if page.Records[0]["_snapshot_ref"] != ref1 {
+		t.Fatalf("j1 should bind ref1 via _evidence_url, got %+v", page.Records[0])
+	}
+	if page.Records[1]["_snapshot_ref"] != ref2 {
+		t.Fatalf("j2 should bind ref2 via source_url, got %+v", page.Records[1])
+	}
+	if _, hasFake := page.Records[2]["_snapshot_ref"]; hasFake || page.Records[2]["_provenance"] != "unmatched" {
+		t.Fatalf("unmatched multi-page row must NOT fall back to ref1 and must mark _provenance=unmatched: %+v", page.Records[2])
+	}
+
+	// Next job hits unchanged j2 with a NEW evidence response -> job 102's JobRecordHit MUST bind to ref_new, while job 101 keeps ref2.
+	ev2New := acquisition.Response{
+		Body:    `<html><title>Page 2 Refreshed</title><body>Page 2 refreshed wrapper</body></html>`,
+		Receipt: acquisition.Receipt{URL: "https://jobs.test/list?page=2", Status: 200, FetchedAt: time.Now().UTC()},
+	}
+	res2, err := store.IngestBatchTx(ctx, db, IngestInput{
+		SourceID: "prov_src", ConnectorVersion: 1, JobID: 102, OutputSchema: schema,
+		Records:  []map[string]any{{"id": "j2", "title": "Job 2", "source_url": "https://jobs.test/list?page=2"}},
+		Evidence: []acquisition.Response{ev2New},
+	})
+	if err != nil || res2.SavedRows != 0 || res2.MatchedRows != 1 || res2.SnapshotRefs[0] == ref2 {
+		t.Fatalf("unexpected second job ingest: %+v err=%v", res2, err)
+	}
+	p102, err := store.DeliverRecordsPage(ctx, "prov_src", 102, "", DefaultMCPResponseMaxBytes, 20, "http://127.0.0.1:8080")
+	if err != nil || p102.Returned != 1 || p102.Records[0]["_snapshot_ref"] != res2.SnapshotRefs[0] {
+		t.Fatalf("expected job 102 hit to carry new snapshot_ref %s, got %+v err=%v", res2.SnapshotRefs[0], p102, err)
+	}
+
+	// Corrupt/delete gzip on disk -> SearchEvidence snapshot_ref read MUST fail instead of silently falling back to PlainExcerpt.
+	if err := os.Remove(gz1Path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SearchEvidence(ctx, nil, "", ref1, "", 5, "http://127.0.0.1:8080"); err == nil {
+		t.Fatal("expected SearchEvidence to fail explicitly when archived .gz file is missing rather than falling back silently")
+	}
+}

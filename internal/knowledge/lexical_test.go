@@ -11,4 +11,10 @@ func TestLexicalIndexRanksExactAndHanMatches(t *testing.T) {
 	if len(hits) != 1 || hits[0].ID != "doc-go" {
 		t.Fatalf("unexpected lexical hits: %+v", hits)
 	}
+	if len(idx.postings["release"]) != 1 || idx.postings["release"][0].docIdx != 1 {
+		t.Fatalf("expected inverted posting list for term 'release', got %+v", idx.postings["release"])
+	}
+	if miss := idx.Search("nonexistent_token_xyz", 5); len(miss) != 0 {
+		t.Fatalf("expected nil/empty hits on unmatched query, got %+v", miss)
+	}
 }

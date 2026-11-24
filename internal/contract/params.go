@@ -186,3 +186,17 @@ func ValidateParameters(raw string, params map[string]any) error {
 	}
 	return nil
 }
+
+// HasDeclaredParameters reports whether a normalized parameter schema defines
+// any query or template parameters (including optional-only parameters).
+func HasDeclaredParameters(raw []byte) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false
+	}
+	var schema ParameterSchema
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		return false
+	}
+	return len(schema.Properties) > 0 || len(schema.Required) > 0
+}

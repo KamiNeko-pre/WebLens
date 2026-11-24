@@ -20,6 +20,7 @@ const (
 	DefaultQueryFieldChars       = 240
 	DefaultMaxFieldChars         = 2048
 	DefaultSnapshotExcerptSize   = 64 * 1024
+	DefaultEvidenceIndexLimit    = 2000
 )
 
 var ErrSilentDrift = errors.New("silent schema drift or soft-block detected")
@@ -36,6 +37,7 @@ type SourceRecord struct {
 	ContentHash      string    `json:"content_hash" gorm:"size:64;not null;index"`
 	PayloadJSON      string    `json:"payload_json" gorm:"type:longtext;not null"`
 	SnapshotRef      string    `json:"snapshot_ref,omitempty" gorm:"size:64;index"`
+	Provenance       string    `json:"provenance,omitempty" gorm:"size:24"`
 	SourceURL        string    `json:"source_url,omitempty" gorm:"type:text"`
 	FetchedAt        time.Time `json:"fetched_at" gorm:"index"`
 	CreatedAt        time.Time `json:"created_at"`
@@ -46,7 +48,7 @@ func (SourceRecord) TableName() string { return "source_records" }
 // SnapshotBlob stores content-addressed metadata + gzip file reference for raw source bodies.
 type SnapshotBlob struct {
 	SnapshotRef  string    `json:"snapshot_ref" gorm:"primaryKey;size:64"`
-	SourceID     string    `json:"source_id" gorm:"size:64;index"`
+	SourceID     string    `json:"source_id" gorm:"size:64;index;index:idx_snapshot_source_fetched,priority:1"`
 	JobID        uint64    `json:"job_id" gorm:"index"`
 	SourceURL    string    `json:"source_url" gorm:"type:text"`
 	Title        string    `json:"title,omitempty" gorm:"size:256"`
@@ -54,11 +56,26 @@ type SnapshotBlob struct {
 	GzipPath     string    `json:"gzip_path,omitempty" gorm:"size:255"`
 	PlainExcerpt string    `json:"-" gorm:"type:mediumtext"`
 	ByteSize     int64     `json:"byte_size"`
-	FetchedAt    time.Time `json:"fetched_at" gorm:"index"`
+	FetchedAt    time.Time `json:"fetched_at" gorm:"index;index:idx_snapshot_source_fetched,priority:2"`
 	CreatedAt    time.Time `json:"created_at"`
 }
 
 func (SnapshotBlob) TableName() string { return "snapshot_blobs" }
+
+// JobRecordHit binds a CrawlTask execution to the exact SourceRecord version
+// and snapshot reference observed during that run, isolating parameterized
+// queries and preserving historical job exports after later record updates.
+type JobRecordHit struct {
+	ID          uint64    `json:"id" gorm:"primaryKey;autoIncrement"`
+	JobID       uint64    `json:"job_id" gorm:"not null;uniqueIndex:idx_job_record_hit,priority:1;index:idx_job_hit_seq,priority:1"`
+	RecordID    uint64    `json:"record_id" gorm:"not null;uniqueIndex:idx_job_record_hit,priority:2;index"`
+	Seq         int       `json:"seq" gorm:"not null;default:0;index:idx_job_hit_seq,priority:2"`
+	SnapshotRef string    `json:"snapshot_ref,omitempty" gorm:"size:64"`
+	Provenance  string    `json:"provenance,omitempty" gorm:"size:24"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+func (JobRecordHit) TableName() string { return "job_record_hits" }
 
 type DriftDiagnosis struct {
 	Code        string         `json:"code"`
@@ -85,6 +102,7 @@ type IngestInput struct {
 type IngestResult struct {
 	InputRows         int             `json:"input_rows"`
 	SavedRows         int             `json:"saved_rows"`
+	MatchedRows       int             `json:"matched_rows"`
 	SkippedDuplicates int             `json:"skipped_duplicates"`
 	SnapshotRefs      []string        `json:"snapshot_refs,omitempty"`
 	Drift             *DriftDiagnosis `json:"drift,omitempty"`

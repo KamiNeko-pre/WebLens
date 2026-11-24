@@ -25,6 +25,7 @@ const (
 type TaskEvent struct {
 	ID        uint64    `json:"id" gorm:"primaryKey;autoIncrement"`
 	TaskID    uint64    `json:"task_id" gorm:"index;not null"`
+	TraceID   string    `json:"trace_id,omitempty" gorm:"size:64;index"`
 	Stage     string    `json:"stage" gorm:"type:varchar(32);not null"`
 	Level     string    `json:"level" gorm:"type:varchar(16);not null"`
 	Code      string    `json:"code,omitempty" gorm:"type:varchar(64)"`

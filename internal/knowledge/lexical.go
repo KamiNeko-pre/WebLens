@@ -38,15 +38,20 @@ type LexicalHit struct {
 
 type indexedDoc struct {
 	id     string
-	terms  map[string]int
 	length int
 }
 
-// LexicalIndex is an immutable in-memory BM25 index over archived text passages.
+type docPosting struct {
+	docIdx int
+	tf     int
+}
+
+// LexicalIndex is an immutable in-memory BM25 inverted index over archived text passages.
 type LexicalIndex struct {
-	docs    []indexedDoc
-	df      map[string]int
-	average float64
+	docs     []indexedDoc
+	df       map[string]int
+	postings map[string][]docPosting
+	average  float64
 }
 
 func LexicalTerms(text string) []string {
@@ -80,18 +85,24 @@ func LexicalTerms(text string) []string {
 }
 
 func BuildLexicalIndex(docs []LexicalDocument) *LexicalIndex {
-	index := &LexicalIndex{df: map[string]int{}}
+	index := &LexicalIndex{
+		docs:     make([]indexedDoc, 0, len(docs)),
+		df:       map[string]int{},
+		postings: map[string][]docPosting{},
+	}
 	for _, input := range docs {
 		terms := LexicalTerms(input.Text)
-		doc := indexedDoc{id: input.ID, terms: map[string]int{}, length: len(terms)}
+		tfMap := make(map[string]int, len(terms))
 		for _, term := range terms {
-			doc.terms[term]++
+			tfMap[term]++
 		}
-		for term := range doc.terms {
+		docIdx := len(index.docs)
+		for term, tf := range tfMap {
 			index.df[term]++
+			index.postings[term] = append(index.postings[term], docPosting{docIdx: docIdx, tf: tf})
 		}
-		index.average += float64(doc.length)
-		index.docs = append(index.docs, doc)
+		index.average += float64(len(terms))
+		index.docs = append(index.docs, indexedDoc{id: input.ID, length: len(terms)})
 	}
 	if len(index.docs) > 0 {
 		index.average /= float64(len(index.docs))
@@ -100,29 +111,38 @@ func BuildLexicalIndex(docs []LexicalDocument) *LexicalIndex {
 }
 
 func (index *LexicalIndex) Search(query string, limit int) []LexicalHit {
-	if index == nil || index.average == 0 || limit <= 0 {
+	if index == nil || index.average == 0 || len(index.docs) == 0 || limit <= 0 {
 		return nil
 	}
-	queryTerms := map[string]bool{}
+	queryTerms := map[string]struct{}{}
 	for _, term := range LexicalTerms(query) {
-		queryTerms[term] = true
+		queryTerms[term] = struct{}{}
 	}
-	var hits []LexicalHit
+	if len(queryTerms) == 0 {
+		return nil
+	}
 	const k1, b = 1.2, 0.75
-	for _, doc := range index.docs {
-		score := 0.0
-		for term := range queryTerms {
-			tf := float64(doc.terms[term])
-			if tf == 0 {
-				continue
-			}
-			df, n := float64(index.df[term]), float64(len(index.docs))
-			idf := math.Log(1 + (n-df+0.5)/(df+0.5))
-			score += idf * tf * (k1 + 1) / (tf + k1*(1-b+b*float64(doc.length)/index.average))
+	n := float64(len(index.docs))
+	scores := make(map[int]float64)
+	for term := range queryTerms {
+		list := index.postings[term]
+		if len(list) == 0 {
+			continue
 		}
-		if score > 0 {
-			hits = append(hits, LexicalHit{ID: doc.id, Score: score})
+		df := float64(index.df[term])
+		idf := math.Log(1 + (n-df+0.5)/(df+0.5))
+		for _, p := range list {
+			docLen := float64(index.docs[p.docIdx].length)
+			tf := float64(p.tf)
+			scores[p.docIdx] += idf * tf * (k1 + 1) / (tf + k1*(1-b+b*docLen/index.average))
 		}
+	}
+	if len(scores) == 0 {
+		return nil
+	}
+	hits := make([]LexicalHit, 0, len(scores))
+	for docIdx, score := range scores {
+		hits = append(hits, LexicalHit{ID: index.docs[docIdx].id, Score: score})
 	}
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].Score == hits[j].Score {

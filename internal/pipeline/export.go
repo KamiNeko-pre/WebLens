@@ -20,14 +20,21 @@ func (s *Store) ExportRecords(ctx context.Context, sourceID string, jobID uint64
 	if strings.TrimSpace(sourceID) == "" && jobID == 0 {
 		return "", "", fmt.Errorf("source_id or job_id is required for export")
 	}
+	scope, err := s.scopedRecordsQuery(ctx, sourceID, jobID)
+	if err != nil {
+		return "", "", err
+	}
+	if scope.Unreconstruct {
+		return "", "", fmt.Errorf("%s", scope.Notice)
+	}
 	var rows []SourceRecord
-	q := s.currentSourceQuery(ctx, sourceID, jobID)
-	if err := q.Order("id ASC").Limit(maxExportRows).Find(&rows).Error; err != nil {
+	if err := scope.Query.Select(scope.SelectCols).Order("source_records.id ASC").Limit(maxExportRows).Find(&rows).Error; err != nil {
 		return "", "", err
 	}
 
 	decoded := make([]map[string]any, 0, len(rows))
 	fieldSet := make(map[string]bool)
+	hasUnmatched := false
 	for _, r := range rows {
 		obj := decodePayloadMap(r.PayloadJSON)
 		for k := range obj {
@@ -35,16 +42,22 @@ func (s *Store) ExportRecords(ctx context.Context, sourceID string, jobID uint64
 		}
 		if r.SnapshotRef != "" {
 			obj["_snapshot_ref"] = r.SnapshotRef
+		} else if r.Provenance == "unmatched" {
+			obj["_provenance"] = "unmatched"
+			hasUnmatched = true
 		}
 		decoded = append(decoded, obj)
 	}
-	columns := make([]string, 0, len(fieldSet)+1)
+	columns := make([]string, 0, len(fieldSet)+2)
 	for k := range fieldSet {
 		columns = append(columns, k)
 	}
 	sort.Strings(columns)
 	if len(decoded) > 0 {
 		columns = append(columns, "_snapshot_ref")
+		if hasUnmatched {
+			columns = append(columns, "_provenance")
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(format)) {
@@ -112,10 +125,10 @@ func (s *Store) ExportRecords(ctx context.Context, sourceID string, jobID uint64
 func buildExportURLs(baseURL, sourceID string, jobID uint64) map[string]string {
 	prefix := strings.TrimRight(baseURL, "/")
 	var basePath string
-	if strings.TrimSpace(sourceID) != "" {
-		basePath = prefix + "/api/v1/sources/" + url.PathEscape(sourceID) + "/export"
-	} else if jobID > 0 {
+	if jobID > 0 {
 		basePath = prefix + "/api/v1/jobs/" + strconv.FormatUint(jobID, 10) + "/export"
+	} else if strings.TrimSpace(sourceID) != "" {
+		basePath = prefix + "/api/v1/sources/" + url.PathEscape(sourceID) + "/export"
 	} else {
 		return nil
 	}
