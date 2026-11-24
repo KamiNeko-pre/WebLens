@@ -61,6 +61,7 @@ func main() {
 	if err != nil {
 		logger.Log.Fatal("Connector service initialization failed", zap.Error(err))
 	}
+	defer connSvc.WaitTelemetry()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

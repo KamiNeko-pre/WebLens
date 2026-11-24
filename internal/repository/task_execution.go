@@ -100,6 +100,7 @@ func UpdateCrawlTaskCheckpointCAS(ctx context.Context, tx *gorm.DB, id uint64, t
 		Where("id = ? AND status = ? AND run_token = ? AND cancelled = ?", id, taskmodel.StatusRunning, token, false).
 		Updates(map[string]any{
 			"checkpoint_json": checkpointJSON,
+			"hits_tracked":    true,
 			"records_saved":   gorm.Expr("records_saved + ?", recordsDelta),
 		})
 	if result.Error != nil {

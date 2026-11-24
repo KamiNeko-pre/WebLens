@@ -84,6 +84,9 @@ func TestOutboxPublisherIntegration(t *testing.T) {
 		if len(taskIDs) == 0 {
 			return
 		}
+		if err := db.Where("task_id IN ?", taskIDs).Delete(&taskmodel.TaskEvent{}).Error; err != nil {
+			t.Error(err)
+		}
 		if err := db.Where("task_id IN ?", taskIDs).Delete(&taskmodel.TaskOutbox{}).Error; err != nil {
 			t.Error(err)
 		}

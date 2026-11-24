@@ -8,8 +8,7 @@ COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gorelay ./cmd/server \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/publisher ./cmd/publisher \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/worker ./cmd/worker \
-    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mcp-check ./cmd/mcp-check \
-    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/bench-mcp ./cmd/bench-mcp
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mcp-check ./cmd/mcp-check
 
 FROM alpine:3.21 AS runtime
 
@@ -23,7 +22,6 @@ COPY --from=builder /out/gorelay /app/gorelay
 COPY --from=builder /out/publisher /app/publisher
 COPY --from=builder /out/worker /app/worker
 COPY --from=builder /out/mcp-check /app/mcp-check
-COPY --from=builder /out/bench-mcp /app/bench-mcp
 COPY configs /app/configs
 COPY web /app/web
 

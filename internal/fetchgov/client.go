@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,6 +29,8 @@ type Config struct {
 	UserAgent        string
 	AuthProfiles     map[string]AuthProfile
 	Renderer         PageRenderer
+	ReplayUpstream   string
+	ReplayDomains    []string
 	RequesterFactory func(policy acquisition.Policy) (Requester, error)
 }
 
@@ -104,6 +107,16 @@ func ConfigFromEnv() (Config, error) {
 		}
 		cfg.Renderer = renderer
 	}
+	if up := strings.TrimRight(strings.TrimSpace(os.Getenv("GORELAY_REPLAY_UPSTREAM")), "/"); up != "" {
+		if rawDomains := strings.TrimSpace(os.Getenv("GORELAY_REPLAY_DOMAINS")); rawDomains != "" {
+			cfg.ReplayUpstream = up
+			for _, d := range strings.Split(rawDomains, ",") {
+				if ld := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), ".")); ld != "" {
+					cfg.ReplayDomains = append(cfg.ReplayDomains, ld)
+				}
+			}
+		}
+	}
 	return cfg, nil
 }
 
@@ -126,8 +139,28 @@ func NewSafeClient(cfg Config) (*SafeClient, error) {
 		cfg.UserAgent = "gorelay"
 	}
 	if cfg.RequesterFactory == nil {
+		replayUp := strings.TrimRight(strings.TrimSpace(cfg.ReplayUpstream), "/")
+		replayDoms := append([]string(nil), cfg.ReplayDomains...)
+		maxBytes := cfg.MaxBodyBytes
 		cfg.RequesterFactory = func(p acquisition.Policy) (Requester, error) {
-			return acquisition.NewPublicFetcher(p)
+			pub, err := acquisition.NewPublicFetcher(p)
+			if err != nil {
+				return nil, err
+			}
+			if replayUp != "" && len(replayDoms) > 0 {
+				tmo := p.Timeout
+				if tmo <= 0 {
+					tmo = 15 * time.Second
+				}
+				return &domainReplayRequester{
+					upstreamBase: replayUp,
+					domains:      replayDoms,
+					public:       pub,
+					maxBytes:     maxBytes,
+					client:       &http.Client{Timeout: tmo},
+				}, nil
+			}
+			return pub, nil
 		}
 	}
 	pol := cfg.Policy
@@ -434,4 +467,88 @@ func cloneStringMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+type domainReplayRequester struct {
+	upstreamBase string
+	domains      []string
+	public       Requester
+	maxBytes     int64
+	client       *http.Client
+}
+
+func (r *domainReplayRequester) matchesHost(host string) bool {
+	for _, d := range r.domains {
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *domainReplayRequester) FetchRequest(ctx context.Context, opts acquisition.RequestOptions) (acquisition.Response, error) {
+	parsed, err := url.Parse(strings.TrimSpace(opts.URL))
+	if err != nil || !r.matchesHost(strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))) {
+		return r.public.FetchRequest(ctx, opts)
+	}
+	method := opts.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	var bodyReader io.Reader
+	if opts.Body != "" {
+		bodyReader = strings.NewReader(opts.Body)
+	}
+	target := r.upstreamBase + "/_replay?url=" + url.QueryEscape(opts.URL)
+	req, err := http.NewRequestWithContext(ctx, method, target, bodyReader)
+	if err != nil {
+		return acquisition.Response{}, err
+	}
+	req.Header.Set("X-Gorelay-Target-Url", opts.URL)
+	for k, v := range opts.Headers {
+		req.Header.Set(k, v)
+	}
+	t0 := time.Now()
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return acquisition.Response{}, err
+	}
+	defer resp.Body.Close()
+
+	limit := r.maxBytes
+	if limit <= 0 {
+		limit = DefaultMaxBodyBytes
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return acquisition.Response{}, err
+	}
+	if int64(len(raw)) > limit {
+		return acquisition.Response{}, fmt.Errorf("response body exceeds %d byte limit", limit)
+	}
+	hdrs := make(map[string]string)
+	for k, vals := range resp.Header {
+		if len(vals) > 0 {
+			hdrs[strings.ToLower(k)] = vals[0]
+		}
+	}
+	return acquisition.Response{
+		Body: string(raw),
+		Receipt: acquisition.Receipt{
+			Method:       method,
+			RequestedURL: opts.URL,
+			URL:          opts.URL,
+			Status:       resp.StatusCode,
+			Bytes:        int64(len(raw)),
+			FetchedAt:    time.Now().UTC(),
+			DurationMS:   time.Since(t0).Milliseconds(),
+			Headers:      hdrs,
+		},
+	}, nil
+}
+
+func (r *domainReplayRequester) Close() {
+	if r.public != nil {
+		r.public.Close()
+	}
 }

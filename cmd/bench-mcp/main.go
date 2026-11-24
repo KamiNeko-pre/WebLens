@@ -18,6 +18,7 @@ import (
 	"gorelay/internal/connector"
 	"gorelay/internal/contract"
 	"gorelay/internal/engine"
+	"gorelay/internal/evalfixtures"
 	"gorelay/internal/fetchgov"
 	"gorelay/internal/mcpserver"
 	"gorelay/internal/pipeline"
@@ -46,11 +47,25 @@ type BenchReport struct {
 }
 
 func main() {
-	mode := flag.String("mode", "sim", "Benchmark mode: sim (self-contained offline) or live (real HTTP MCP server)")
+	mode := flag.String("mode", "sim", "Benchmark mode: sim (self-contained offline), live (real HTTP MCP server), or suite (full MySQL+Redis benchmark suite)")
 	endpoint := flag.String("mcp", "http://127.0.0.1:8080/mcp", "Live MCP endpoint for -mode live")
 	targetURL := flag.String("target-url", "", "Public JSON API URL to probe/deploy/reuse in -mode live")
 	sourceID := flag.String("source-id", "", "Optional connector source_id for -mode live (default auto-generated)")
+	mysqlDSN := flag.String("mysql-dsn", "", "MySQL DSN for -mode suite (defaults to MYSQL_INTEGRATION_DSN)")
+	redisAddr := flag.String("redis-addr", "", "Redis address for -mode suite (defaults to REDIS_ADDR)")
 	flag.Parse()
+
+	if *mode == "suite" {
+		suiteRep, err := runFullSuite(context.Background(), *mysqlDSN, *redisAddr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(suiteRep)
+		return
+	}
 
 	var report BenchReport
 	var err error
@@ -114,10 +129,22 @@ func runSimulation(ctx context.Context) (BenchReport, error) {
 	var driftActive atomic.Bool
 	var hits atomic.Int32
 
-	// Bloated realistic JSON payload (~32KB noise) vs projected fields (~320 bytes).
-	noise := strings.Repeat("unused_telemetry_blob_", 1200)
-	apiP1 := fmt.Sprintf(`{"next_cursor":"p2","items":[{"id":"go1.26.0","notes":"Green tea GC","noise":%q}]}`, noise)
-	apiP2 := `{"next_cursor":"","items":[{"id":"go1.26.1","notes":"Security patch release"}]}`
+	pages := evalfixtures.EtcdReleasesPages()
+	var p1Items, p2Items []map[string]any
+	if err := json.Unmarshal([]byte(pages[0]), &p1Items); err != nil {
+		return BenchReport{}, err
+	}
+	if err := json.Unmarshal([]byte(pages[1]), &p2Items); err != nil {
+		return BenchReport{}, err
+	}
+	if len(p1Items) == 0 || len(p2Items) == 0 {
+		return BenchReport{}, fmt.Errorf("expected non-empty recorded etcd fixture pages")
+	}
+	wantP2Tag, _ := p2Items[0]["tag_name"].(string)
+	apiP1Bytes, _ := json.Marshal(map[string]any{"next_cursor": "p2", "items": p1Items})
+	apiP2Bytes, _ := json.Marshal(map[string]any{"next_cursor": "", "items": p2Items[:min(2, len(p2Items))]})
+	apiP1 := string(apiP1Bytes)
+	apiP2 := string(apiP2Bytes)
 
 	cfg := fetchgov.DefaultConfig()
 	cfg.RespectRobots = true
@@ -158,7 +185,7 @@ func runSimulation(ctx context.Context) (BenchReport, error) {
 		URLTemplate:    "https://api.example.org/api/releases",
 		Method:         http.MethodGet,
 		ItemsPath:      "/items",
-		FieldMapping:   map[string]string{"id": "/id", "notes": "/notes"},
+		FieldMapping:   map[string]string{"id": "/tag_name", "notes": "/published_at"},
 		Pagination:     "cursor",
 		PageParam:      "cursor",
 		NextCursorPath: "/next_cursor",
@@ -175,16 +202,18 @@ func runSimulation(ctx context.Context) (BenchReport, error) {
 	if err != nil {
 		return BenchReport{}, err
 	}
-	resumedOnlyPage2 := hits.Load()-hitsBeforeResume == 1 && len(resumedRows) == 1 && resumedRows[0]["id"] == "go1.26.1"
+	resumedOnlyPage2 := hits.Load()-hitsBeforeResume == 1 && len(resumedRows) == min(2, len(p2Items)) && resumedRows[0]["id"] == wantP2Tag
 
-	// Measure baseline raw JSON vs projected JSON payload size.
-	proj := pipeline.SanitizeAndProject(map[string]any{
-		"id":    "go1.26.0",
-		"notes": "Green tea GC",
-		"noise": noise,
-	}, outSchema)
+	// Measure authentic raw JSON response bytes vs schema-projected records.
 	rawBytes := len(apiP1) + len(apiP2)
-	projBytes := len(proj.PayloadJSON) + len(`{"id":"go1.26.1","notes":"Security patch release"}`)
+	var projBytes int
+	for _, it := range append(append([]map[string]any{}, p1Items...), p2Items[:min(2, len(p2Items))]...) {
+		p := pipeline.SanitizeAndProject(map[string]any{
+			"id":    it["tag_name"],
+			"notes": it["published_at"],
+		}, outSchema)
+		projBytes += len(p.PayloadJSON)
+	}
 	reduction := 100.0 * (1.0 - float64(projBytes)/float64(rawBytes))
 
 	// 3. Verify silent drift gate catches soft-block 200 page before DB mutation.

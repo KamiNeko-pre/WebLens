@@ -47,13 +47,13 @@ go run ./cmd/bench-mcp -mode sim
   "cold_build_round_trips": 2,
   "warm_reuse_round_trips": 1,
   "cache_hit_round_trips": 1,
-  "baseline_raw_bytes": 26561,
-  "gorelay_projected_bytes": 90,
-  "payload_reduction_pct": 99.66115733594367,
+  "baseline_raw_bytes": 207232,
+  "gorelay_projected_bytes": 560,
+  "payload_reduction_pct": 99.72977146386658,
   "drift_blocked_overwrite": true,
   "checkpoint_resumed_page_2": true,
   "http_api_promoted": true,
-  "duration_ms": 1
+  "duration_ms": 17
 }
 ```
 
@@ -105,12 +105,35 @@ GORELAY_ADMIN_TOKEN=local-dev-admin-token go run ./cmd/mcp-check -url http://127
   <img src=".github/assets/architecture.svg" alt="GoRelay 进程与数据流拓扑">
 </picture>
 
-- **固定 6 个 MCP 工具**：连接器持久化在 MySQL 中按域名或关键词检索，不向宿主动态注册新工具。握手指令控制在 `<1 KiB` 内并附带活跃连接器字段类型；单次查询支持最多 4 个服务端视图（过滤、排序、分组、URL 提取），大结果集直接走 CSV / JSON / Markdown 导出链接。
-- **进程级沙箱与统一出网**：标准 JSON 接口走声明式 `http_api`（内置 `page` / `offset` / `cursor` 分页）；复杂页面解析在独立 `lua-runner -child` 子进程运行（只读根文件系统、`cap_drop: ALL`、无宿主机密钥、超时或取消强杀进程树）。沙箱不直连外网，所有请求经父进程 `SafeClient` 代理，统一执行内网/回环阻断、`robots.txt`、单域名令牌桶限速、429 熔断与 `5 MiB` 体积上限。
+- **固定 6 个 MCP 工具**：连接器持久化在 MySQL 中按域名或关键词检索，不向宿主动态注册新工具。握手指令控制在 `<1.5 KiB` 内并附带活跃连接器 `kind`、`params=[...]` 参数与字段类型；支持 `kind="discovery"` 参数化垂直发现（通过 `job_record_hits` 与 `active_dedup_key` 精确隔离多参数查询结果及历史版本，兼容合法 `0` 行空结果），单次查询支持最多 4 个服务端视图（过滤、排序、分组、URL 提取），大结果集直接走 JSON / CSV / Markdown 多格式导出接口。
+- **进程级沙箱与统一出网**：探测支持牛客 `window.__INITIAL_STATE__` 等 SSR 内嵌状态自动识别；标准 JSON 接口走声明式 `http_api`（内置 `page` / `offset` / `cursor` 分页）；复杂页面解析在独立 `lua-runner -child` 子进程运行（只读根文件系统、`cap_drop: ALL`、无宿主机密钥、超时或取消强杀进程树）。沙箱不直连外网，所有请求经父进程 `SafeClient` 代理，统一执行内网/回环阻断、`robots.txt`、单域名令牌桶限速、429 熔断、`5 MiB` 体积上限与按域名白名单注入 `AuthProfile` 凭据。
 - **静默漂移拦截与版本回滚**：数据落库前校验必填字段、行数基线和伪 `200` 拦截页，异常时回滚本次数据事务保留旧记录，并独立记录 `DriftEvent`；历史版本不可变留存，支持通过 `rollback_to` 切回。入库前同时剥离 `<script>` 与不可见控制字符。
-- **Outbox 投递与页级断点续跑**：多页任务与异步刷新走 `MySQL Outbox → Redis Streams → Worker`。任务创建与 Outbox 同事务写入；Worker 崩溃后由 `XAUTOCLAIM` 接管，配合租约心跳与 `run_token` CAS 校验防止旧节点回写，并从已落盘的 `checkpoint` 页码继续。原始响应按 SHA-256 异步 Gzip 归档，内置纯 Go BM25 检索。
+- **Outbox 投递、断点续跑与同步 Gzip 溯源**：多页任务与异步刷新走 `MySQL Outbox → Redis Streams → Worker`。任务创建与 Outbox 同事务写入；Worker 崩溃后由 `XAUTOCLAIM` 接管，配合租约心跳与 `run_token` CAS 校验防止旧节点回写，并从已落盘的 `checkpoint` 页码继续。多响应批次按 `_evidence_url` / `_snapshot_idx` 逐行精确绑定（未匹配显式标记 `unmatched`），原始响应在事务提交前同步有界并发写入 Gzip（SHA-256 校验），内置纯 Go BM25 倒排索引检索。入口 `trace_id`（支持 W3C `traceparent` / `X-Trace-Id`）贯通连接器任务、`TaskEvent` 与 `lua-runner` 请求头。
 
 GoRelay 不内置聊天模型（不在工具内部嵌套 Agent 循环），完整模块边界与表结构见 [`docs/architecture-v2.md`](docs/architecture-v2.md)。
+
+---
+
+## 实测与评测
+
+### 1. 公开可复现系统基准（干净检出即可重跑）
+
+基于 MySQL 8.4 + Redis 7.4 及真实录制的垂直站点/开源接口回放集（`etcd-io/etcd` 4 页 40 条 `665,942 B`、牛客实习 SSR、Greenhouse、Lever、Ashby、HN Algolia、GitHub Search 及 5,000 份 4–8 KiB 快照语料）：
+
+| 验证维度 | 基准 / 对照条件 | GoRelay 实测结果 | 复现入口 |
+| :--- | :--- | :--- | :--- |
+| **多视图下推压缩** | `etcd` 4 页原始 JSON (`665,942 B`) | 4 视图下推返回 **`1,817 B`（-99.73%）**，跨会话复用 `0` 上游；`c=16` 热读 **`P95=10.28 ms / 2,153.9 QPS`** | `go run ./cmd/bench-mcp -mode suite` |
+| **200 并发 Singleflight（单副本）** | `MaxOpenConns=64` 下 200 并发 `force_refresh` | `dedupFlights` + 共享 `taskID` 轮询：**`1` DB 任务 / `1` 上游回源（`199/200` 合并、-99.5%、`0` 错误、`491 ms`）** | `go run ./cmd/bench-mcp -mode suite` |
+| **2,000 Outbox + 16 Workers** | 2,000 事件逐条同步落库 (`22,428 ms`) | 40 ms 异步合批 **`190 ms`（`118×`）**；**2,000 积压 16 Workers `8,009 ms` 排空（`249.7 tasks/s`、`PEL=0`）** | `go run ./cmd/bench-mcp -mode suite` |
+| **5,000 快照 BM25（`Title + <=64 KiB PlainExcerpt`）** | MySQL 扫描+全量重建 (`P95=1,485.15 ms`)<br>`pprof` 重构：`1,250 ms/op`, `797.9 MB/op` | 冷建 `1,453.78 ms`；**热缓存 `P95=21.74 ms`（-98.5%）**，10 组独立多词查询 **100% Top-5 Recall**<br>`pprof` 缓存检索 **`0.85 ms/op`, `282.8 KB/op`（-99.96%）, `85 allocs`** | `go test -bench=BM25.*5000 -benchmem ./internal/pipeline` |
+| **远端 `-child` 探针与边界回归** | `cmd/eval-mcp` 拉起独立 `lua-runner -serve` | 2 页 Lua 均由远端 `-child` 经共享 `/_replay` 计数；覆盖牛客 SSR、`AuthProfile` 跨域拒绝、`SSRF_BLOCKED` 与历史 CSV 导出 | `go test -v ./cmd/eval-mcp` |
+
+### 2. 本地实测专项（公网抽验、真 Compose 故障与 8 题原生 MCP 自消融）
+
+- **公网抽验（`2026-11-24T17:52Z`）**：牛客实习中心 `window.__INITIAL_STATE__` (`371,867 B`, 20 条结构化岗位)、Cloudflare Greenhouse (`508` 岗位)、Palantir Lever (`20`)、Ashby (`78`)、HN Algolia、GitHub Search 均实时 HTTP `200` 验证。
+- **6 容器 Compose `B2` 双故障点强杀**：针对 `app / publisher / worker / lua-runner(-child) / redis / mysql`（无 `InlineExec`）实测：提交前 `SIGKILL worker-1` 后 `XAUTOCLAIM` 恢复允许第 2 页重取并产出 `40/40` 唯一行、`PEL=0`、`4/4` `.gz` 解压 SHA-256 校验一致；第 1–2 页提交后冻结 `worker-1`、由 `worker-2` 接管完成第 3–4 页（第 1–2 页 **`0` 重复抓取**、`PEL=0`），旧 `worker-1` 解冻唤醒后的回写被 CAS 拒绝（`0` 行受影响）。
+- **8 题原生 MCP 自消融（本地实测，关闭「动态目录提示 + 服务端查询下推」合并对照）**：在固定同模型、纯只读隔离子代理（`0` 仓库偷看）下对比 `/mcp` 与 `/mcp-ablation`，**双方均 8/8（10/10 子任务）全对**：开启两项优化后，规划轮次 **`32 → 14（-56.25%）`**、MCP 调用 **`145 → 30（-79.31%）`**、MCP 返回荷载 **`230,912 B → 43,566 B（-81.13%）`**（请求+返回 **`255,946 B → 52,699 B（-79.41%）`**）、宿主模型增量 Token **`354,349 → 139,703（-60.57%）`**（Cache Read `1,967,389 → 333,503（-83.05%）`）。
+  - *分会话明细*：Full S1 `7 轮 / 19 MCP / 22,557 B 响应 / 77,813 增量 Token`，Full S2 `7 轮 / 11 MCP / 21,009 B 响应 / 61,890 增量 Token`；Ablation S1 `13 轮 / 40 MCP / 49,212 B 响应 / 130,759 增量 Token`，Ablation S2 `19 轮 / 105 MCP / 181,700 B 响应 / 223,590 增量 Token`。
 
 ---
 
@@ -126,31 +149,34 @@ GoRelay 不内置聊天模型（不在工具内部嵌套 Agent 循环），完�
 | `gorelay_search_evidence` | 只读 | 限定 `source_ids` 用纯 Go BM25 检索归档原文，或按 `snapshot_ref` 分页阅读快照 |
 
 <details>
-<summary><strong>HTTP 管理、流式导出接口与目录结构</strong></summary>
+<summary><strong>HTTP 管理、多格式导出接口与目录结构</strong></summary>
 
 #### HTTP 接口（Bearer Token 鉴权）
 
 | 路径 | 用途 |
 | :--- | :--- |
+| `POST/GET /mcp` | GoRelay v2 Streamable HTTP MCP 入口 |
 | `GET /api/v1/connectors` | 连接器列表与缓存状态 |
 | `GET /api/v1/metrics/summary` | 命中类型、延迟、入库量与漂移汇总 |
+| `GET /api/v1/traces` | MCP 最近工具调用统计与耗时/错误码摘要 |
+| `GET /api/v1/traces/:trace_id` | 按 `trace_id` 聚合同步入口、Outbox 排队耗时与 Worker 事件 |
 | `GET /api/v1/drift-events` | 漂移拦截事件与诊断样本 |
 | `GET /api/v1/jobs/:id` | 单次任务状态与生命周期事件 |
 | `GET /api/v1/sources/:id/export` | 导出数据源全量记录（`?format=csv\|json\|md`） |
-| `GET /api/v1/jobs/:id/export` | 导出单次任务记录（`?format=csv\|json\|md`） |
+| `GET /api/v1/jobs/:id/export` | 导出单次作业精准命中版本记录（`?format=csv\|json\|md`，`job_record_hits` 隔离） |
 | `GET /api/v1/evidence` | BM25 证据检索与 SHA-256 快照读取 |
 
 #### 代码目录
 
 | 目录 | 说明 |
 | :--- | :--- |
-| [`internal/mcpserver`](internal/mcpserver) | 固定 6 工具 MCP Server、JSON Schema 枚举、动态目录与结构化错误 |
-| [`internal/probe`](internal/probe) | 目标探测、内嵌 JSON 识别与 60s 短缓存 |
-| [`internal/connector`](internal/connector) | 连接器版本库、`http_api` 分页执行、试跑晋升与 CheckpointHub |
-| [`internal/fetchgov`](internal/fetchgov) · [`cmd/lua-runner`](cmd/lua-runner) | 共享 `SafeClient` 出网代理与 `-child` 独立进程沙箱 |
-| [`internal/pipeline`](internal/pipeline) | 漂移门禁、文本净化、多视图下推、异步 Gzip/BM25 与流式导出 |
-| [`internal/worker`](internal/worker) · [`internal/repository`](internal/repository) | Outbox 投递、Redis Streams 消费组、租约续期、`XAUTOCLAIM` 与 CAS 提交 |
-| [`cmd`](cmd) · [`configs/mcp`](configs/mcp) | 各进程入口、仿真/探活 CLI 与 MCP 客户端配置模板 |
+| [`internal/mcpserver`](internal/mcpserver) | 固定 6 工具 MCP Server、JSON Schema 枚举、动态目录、自消融开关与结构化错误 |
+| [`internal/probe`](internal/probe) | 目标探测、SSR 内嵌状态（`window.__INITIAL_STATE__`）提取与 60s 短缓存 |
+| [`internal/connector`](internal/connector) | 连接器版本库、`http_api` 分页、200 并发 `dedupFlights` Singleflight 与 CheckpointHub |
+| [`internal/fetchgov`](internal/fetchgov) · [`cmd/lua-runner`](cmd/lua-runner) | 共享 `SafeClient` 出网代理（SSRF/`AuthProfile`）与 `-child` 独立进程沙箱 |
+| [`internal/pipeline`](internal/pipeline) | 漂移门禁、文本净化、多视图下推、`job_record_hits` 隔离、同步 Gzip 与 BM25 倒排溯源 |
+| [`internal/worker`](internal/worker) · [`internal/repository`](internal/repository) | Outbox 批投递、Redis Streams 消费组、租约续期、`XAUTOCLAIM` 与 CAS 提交 |
+| [`cmd`](cmd) · [`internal/evalfixtures`](internal/evalfixtures) · [`configs/mcp`](configs/mcp) | 进程入口、压测/共享回放自消融 CLI、垂直源回放语料与 MCP 客户端模板 |
 
 </details>
 

@@ -7,12 +7,26 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorelay/internal/connector"
+	"gorelay/internal/contract"
+	"gorelay/internal/mcpserver"
 	"gorelay/internal/repository"
 	taskmodel "gorelay/internal/task"
+	"gorm.io/gorm"
 )
 
 type V2Handler struct {
 	Service *connector.Service
+	Tracer  *mcpserver.TraceStore
+}
+
+func (h V2Handler) db() *gorm.DB {
+	if repository.DB != nil {
+		return repository.DB
+	}
+	if h.Service != nil {
+		return h.Service.DB
+	}
+	return nil
 }
 
 func (h V2Handler) ListConnectors(c *gin.Context) {
@@ -161,4 +175,126 @@ func (h V2Handler) ExportJob(c *gin.Context) {
 		return
 	}
 	c.Data(http.StatusOK, contentType, []byte(body))
+}
+
+func (h V2Handler) ListTraces(c *gin.Context) {
+	if h.Tracer == nil {
+		c.JSON(http.StatusOK, gin.H{"summary": mcpserver.TraceSummary{ByTool: map[string]int64{}}, "entries": []mcpserver.MCPTraceEntry{}})
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"summary": h.Tracer.Summary(),
+		"entries": h.Tracer.Snapshot(limit),
+	})
+}
+
+type traceJobBreakdown struct {
+	JobID         uint64                `json:"job_id"`
+	SourceID      string                `json:"source_id,omitempty"`
+	TraceID       string                `json:"trace_id,omitempty"`
+	Status        taskmodel.Status      `json:"status"`
+	HitType       string                `json:"hit_type,omitempty"`
+	LatencyMS     int64                 `json:"latency_ms"`
+	OutboxQueueMS *int64                `json:"outbox_queue_ms,omitempty"`
+	WorkerExecMS  *int64                `json:"worker_exec_ms,omitempty"`
+	Events        []taskmodel.TaskEvent `json:"events"`
+}
+
+func (h V2Handler) GetTrace(c *gin.Context) {
+	traceID := contract.NormalizeTraceID(c.Param("trace_id"))
+	if traceID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid trace_id"})
+		return
+	}
+	db := h.db()
+	if h.Tracer == nil && db == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "trace store and database unavailable"})
+		return
+	}
+	mcpCalls := []mcpserver.MCPTraceEntry{}
+	if h.Tracer != nil {
+		mcpCalls = h.Tracer.FindByTraceID(traceID)
+	}
+	jobIDSet := make(map[uint64]struct{}, len(mcpCalls))
+	for _, call := range mcpCalls {
+		if call.JobID > 0 {
+			jobIDSet[call.JobID] = struct{}{}
+		}
+	}
+
+	var tasks []taskmodel.CrawlTask
+	if db != nil {
+		var ids []uint64
+		for id := range jobIDSet {
+			ids = append(ids, id)
+		}
+		q := db.WithContext(c.Request.Context()).Model(&taskmodel.CrawlTask{})
+		if len(ids) > 0 {
+			q = q.Where("trace_id = ? OR id IN ?", traceID, ids)
+		} else {
+			q = q.Where("trace_id = ?", traceID)
+		}
+		_ = q.Order("id ASC").Limit(20).Find(&tasks).Error
+	}
+	if len(mcpCalls) == 0 && len(tasks) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "trace not found"})
+		return
+	}
+
+	jobs := make([]traceJobBreakdown, 0, len(tasks))
+	if db != nil && len(tasks) > 0 {
+		taskIDs := make([]uint64, len(tasks))
+		for i, t := range tasks {
+			taskIDs[i] = t.ID
+		}
+		outboxByTask := make(map[uint64]taskmodel.TaskOutbox, len(taskIDs))
+		var outboxes []taskmodel.TaskOutbox
+		if db.WithContext(c.Request.Context()).Where("task_id IN ?", taskIDs).Find(&outboxes).Error == nil {
+			for _, ob := range outboxes {
+				outboxByTask[ob.TaskID] = ob
+			}
+		}
+		eventsByTask := make(map[uint64][]taskmodel.TaskEvent, len(taskIDs))
+		var events []taskmodel.TaskEvent
+		if db.WithContext(c.Request.Context()).Where("task_id IN ?", taskIDs).Order("id ASC").Find(&events).Error == nil {
+			for _, ev := range events {
+				eventsByTask[ev.TaskID] = append(eventsByTask[ev.TaskID], ev)
+			}
+		}
+		for _, t := range tasks {
+			item := traceJobBreakdown{
+				JobID:     t.ID,
+				SourceID:  t.SourceID,
+				TraceID:   t.TraceID,
+				Status:    t.Status,
+				HitType:   t.HitType,
+				LatencyMS: t.LatencyMS,
+				Events:    eventsByTask[t.ID],
+			}
+			if item.Events == nil {
+				item.Events = []taskmodel.TaskEvent{}
+			}
+			if ob, ok := outboxByTask[t.ID]; ok && ob.PublishedAt != nil {
+				qms := ob.PublishedAt.Sub(ob.CreatedAt).Milliseconds()
+				item.OutboxQueueMS = &qms
+			}
+			if t.StartedAt != nil && t.FinishedAt != nil {
+				ems := t.FinishedAt.Sub(*t.StartedAt).Milliseconds()
+				item.WorkerExecMS = &ems
+			}
+			jobs = append(jobs, item)
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"trace_id":  traceID,
+		"mcp_calls": mcpCalls,
+		"jobs":      jobs,
+	})
 }

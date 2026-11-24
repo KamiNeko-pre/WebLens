@@ -167,29 +167,21 @@ func escapePointer(s string) string {
 	return strings.ReplaceAll(s, "/", "~1")
 }
 
-// ExtractEmbeddedJSON finds inline JSON payloads embedded inside static HTML (<script type="application/json">, __NEXT_DATA__, JSON-LD).
+// ExtractEmbeddedJSON finds inline JSON payloads embedded inside static HTML (<script type="application/json">, __NEXT_DATA__, JSON-LD)
+// as well as SSR window assignments like window.__INITIAL_STATE__=, window.__NUXT__=, and window.__PRELOADED_STATE__=.
 func ExtractEmbeddedJSON(rawHTML string, pageURL string) []CandidateAPI {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(rawHTML))
 	if err != nil {
 		return nil
 	}
 	var out []CandidateAPI
-	doc.Find(`script#__NEXT_DATA__, script[type="application/json"], script[type="application/ld+json"]`).Each(func(i int, s *goquery.Selection) {
-		if len(out) >= 4 {
+	appendCandidate := func(source, rawJSON string) {
+		if len(out) >= 4 || len(rawJSON) < 2 || len(rawJSON) > 1<<20 {
 			return
 		}
-		text := strings.TrimSpace(s.Text())
-		if len(text) < 2 || len(text) > 1<<20 {
+		sum, jErr := SummarizeJSON([]byte(rawJSON))
+		if jErr != nil || (len(sum.Fields) == 0 && sum.ItemCount == 0) {
 			return
-		}
-		sum, err := SummarizeJSON([]byte(text))
-		if err != nil || (len(sum.Fields) == 0 && sum.ItemCount == 0) {
-			return
-		}
-		id, _ := s.Attr("id")
-		source := "embedded_json"
-		if id != "" {
-			source = "embedded_json:#" + id
 		}
 		out = append(out, CandidateAPI{
 			Source:         source,
@@ -201,8 +193,102 @@ func ExtractEmbeddedJSON(rawHTML string, pageURL string) []CandidateAPI {
 			SampleFields:   sum.Fields,
 			SampleRow:      sum.SampleRow,
 		})
+	}
+
+	doc.Find(`script#__NEXT_DATA__, script[type="application/json"], script[type="application/ld+json"]`).Each(func(_ int, s *goquery.Selection) {
+		if len(out) >= 4 {
+			return
+		}
+		id, _ := s.Attr("id")
+		source := "embedded_json"
+		if id != "" {
+			source = "embedded_json:#" + id
+		}
+		appendCandidate(source, strings.TrimSpace(s.Text()))
+	})
+
+	stateMarkers := []string{
+		"window.__INITIAL_STATE__",
+		"window.__NUXT__",
+		"window.__PRELOADED_STATE__",
+		"window.__APP_DATA__",
+	}
+	doc.Find("script").Each(func(_ int, s *goquery.Selection) {
+		if len(out) >= 4 {
+			return
+		}
+		if _, hasSrc := s.Attr("src"); hasSrc {
+			return
+		}
+		body := s.Text()
+		for _, marker := range stateMarkers {
+			if len(out) >= 4 {
+				return
+			}
+			if raw, ok := extractAssignedJSON(body, marker); ok {
+				appendCandidate("embedded_json:"+marker, raw)
+			}
+		}
 	})
 	return out
+}
+
+func extractAssignedJSON(scriptText, marker string) (string, bool) {
+	idx := strings.Index(scriptText, marker)
+	if idx < 0 {
+		return "", false
+	}
+	rest := scriptText[idx+len(marker):]
+	eq := strings.IndexByte(rest, '=')
+	if eq < 0 || eq > 16 {
+		return "", false
+	}
+	rest = strings.TrimLeft(rest[eq+1:], " \t\r\n")
+	if len(rest) == 0 || (rest[0] != '{' && rest[0] != '[') {
+		return "", false
+	}
+	openCh := rest[0]
+	closeCh := byte('}')
+	if openCh == '[' {
+		closeCh = ']'
+	}
+	depth := 0
+	var quote byte
+	escaped := false
+	limit := len(rest)
+	if limit > 1<<20 {
+		limit = 1 << 20
+	}
+	for i := 0; i < limit; i++ {
+		ch := rest[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			continue
+		}
+		if ch == openCh {
+			depth++
+		} else if ch == closeCh {
+			depth--
+			if depth == 0 {
+				return rest[:i+1], true
+			}
+		}
+	}
+	return "", false
 }
 
 // ExtractDOMSummary returns compact repeated selector candidates and checks whether the page is an empty SPA shell.

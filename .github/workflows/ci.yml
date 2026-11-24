@@ -1,0 +1,76 @@
+name: GoRelay CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_pw
+          MYSQL_DATABASE: gorelay_it_all
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci_root_pw --silent"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Initialize isolated MySQL integration databases
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends default-mysql-client
+          mysql -h 127.0.0.1 -P 3306 -uroot -pci_root_pw -e "
+            CREATE DATABASE IF NOT EXISTS gorelay_it_outbox CHARACTER SET utf8mb4;
+            CREATE DATABASE IF NOT EXISTS gorelay_it_pub CHARACTER SET utf8mb4;
+            CREATE DATABASE IF NOT EXISTS gorelay_it_closure CHARACTER SET utf8mb4;
+          "
+
+      - name: Vet and run all packages with -race against live MySQL and Redis
+        env:
+          CGO_ENABLED: "1"
+          MYSQL_INTEGRATION_DSN: "root:ci_root_pw@tcp(127.0.0.1:3306)/gorelay_it_all?charset=utf8mb4&parseTime=True&loc=UTC"
+          MESSAGE_TASK_TEST_MYSQL_DSN: "root:ci_root_pw@tcp(127.0.0.1:3306)/gorelay_it_all?charset=utf8mb4&parseTime=True&loc=UTC"
+          OUTBOX_TEST_MYSQL_DSN: "root:ci_root_pw@tcp(127.0.0.1:3306)/gorelay_it_outbox?charset=utf8mb4&parseTime=True&loc=UTC"
+          PUBLISHER_TEST_MYSQL_DSN: "root:ci_root_pw@tcp(127.0.0.1:3306)/gorelay_it_pub?charset=utf8mb4&parseTime=True&loc=UTC"
+          CLOSURE_TEST_MYSQL_DSN: "root:ci_root_pw@tcp(127.0.0.1:3306)/gorelay_it_closure?charset=utf8mb4&parseTime=True&loc=UTC"
+          REDIS_INTEGRATION: "1"
+          GORELAY_REDIS_ADDR: "127.0.0.1:6379"
+          OUTBOX_TEST_REDIS_ADDR: "127.0.0.1:6379"
+          PUBLISHER_TEST_REDIS_ADDR: "127.0.0.1:6379"
+          CLOSURE_TEST_REDIS_ADDR: "127.0.0.1:6379"
+          GORELAY_LIVE_REDIS_ADDR: "127.0.0.1:6379"
+        run: |
+          go vet ./cmd/... ./internal/...
+          go test -race -count=1 ./cmd/... ./internal/...
+
+      - name: Verify offline simulation and production container builds
+        run: |
+          go run ./cmd/bench-mcp -mode sim
+          docker build -t gorelay:ci-check .
+          docker build -t gorelay-runner:ci-check -f Dockerfile.runner .

@@ -7,33 +7,41 @@ import (
 
 	"gorelay/internal/queue"
 	"gorelay/internal/repository"
-	taskmodel "gorelay/internal/task"
 )
 
 // PublishPendingTaskOutboxes publishes the task IDs from one bounded Outbox
-// batch. Its count includes only records marked published by this call.
+// batch using Redis pipelining and a single batched MySQL transaction.
 // Retries can deliver duplicates and require downstream idempotency.
 func PublishPendingTaskOutboxes(ctx context.Context, limit int) (int, error) {
 	outboxes, err := repository.ListUnpublishedTaskOutboxes(ctx, limit)
 	if err != nil {
 		return 0, fmt.Errorf("load outbox batch (limit %d): %w", limit, err)
 	}
-	publishedCount := 0
-	for _, outbox := range outboxes {
-		messageID, err := queue.PublishTask(ctx, outbox.TaskID)
-		if err != nil {
-			return publishedCount, fmt.Errorf("publish outbox %d for task %d: %w", outbox.ID, outbox.TaskID, err)
-		}
-		if err := repository.MarkTaskOutboxPublished(ctx, outbox.ID, messageID, time.Now()); err != nil {
-			return publishedCount, fmt.Errorf("mark outbox %d published (message %q): %w", outbox.ID, messageID, err)
-		}
-		repository.RecordTaskEventBestEffort(ctx, taskmodel.TaskEvent{
-			TaskID:  outbox.TaskID,
-			Stage:   taskmodel.EventStagePublished,
-			Level:   taskmodel.EventLevelInfo,
-			Message: fmt.Sprintf("已写入 Redis Stream，消息 ID 为 %s", messageID),
+	if len(outboxes) == 0 {
+		return 0, nil
+	}
+	taskIDs := make([]uint64, len(outboxes))
+	for i, o := range outboxes {
+		taskIDs[i] = o.TaskID
+	}
+	messageIDs, pubErr := queue.PublishTasksBatch(ctx, taskIDs)
+	if len(messageIDs) == 0 && pubErr != nil {
+		return 0, fmt.Errorf("publish outbox batch: %w", pubErr)
+	}
+	items := make([]repository.PublishedOutboxItem, 0, len(messageIDs))
+	for i, msgID := range messageIDs {
+		items = append(items, repository.PublishedOutboxItem{
+			OutboxID:  outboxes[i].ID,
+			TaskID:    outboxes[i].TaskID,
+			MessageID: msgID,
 		})
-		publishedCount++
+	}
+	publishedCount, markErr := repository.MarkTaskOutboxesPublishedBatch(ctx, items, time.Now())
+	if markErr != nil {
+		return publishedCount, fmt.Errorf("mark outbox batch published: %w", markErr)
+	}
+	if pubErr != nil {
+		return publishedCount, fmt.Errorf("partial outbox batch publish: %w", pubErr)
 	}
 	return publishedCount, nil
 }

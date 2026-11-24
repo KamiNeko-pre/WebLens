@@ -127,3 +127,34 @@ func TestProberDetectsEmbeddedAndXHRCandidatesOnSPA(t *testing.T) {
 		t.Fatalf("expected LookupRecent cache hit after Probe, got ok=%v body=%q", ok, got.Body)
 	}
 }
+
+func TestProberDetectsSSRInitialStateJSON(t *testing.T) {
+	cfg := fetchgov.DefaultConfig()
+	cfg.RequestsPerSec = 100
+	cfg.Burst = 100
+	cfg.RequesterFactory = func(acquisition.Policy) (fetchgov.Requester, error) {
+		return &probeRequesterStub{
+			contentType: "text/html; charset=utf-8",
+			body: `<html><head><title>Vertical Jobs</title></head><body><div id="app"></div>
+<script>window.__INITIAL_STATE__={"jobStore":{"items":[{"jobId":101,"title":"Go Backend Intern","city":"Beijing","salary":"25k"},{"jobId":102,"title":"AI Infra Intern","city":"Shanghai","salary":"28k"}],"total":40,"page":1}};(function(){})();</script>
+</body></html>`,
+		}, nil
+	}
+	client, err := fetchgov.NewSafeClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	out, err := NewProber(client).Probe(context.Background(), ProbeRequest{URL: "https://jobs.example.com/search", DetectAPI: true, UseBrowser: "never"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.CandidateAPIs) == 0 || out.CandidateAPIs[0].Source != "embedded_json:window.__INITIAL_STATE__" {
+		t.Fatalf("expected window.__INITIAL_STATE__ embedded JSON candidate, got %+v", out.CandidateAPIs)
+	}
+	cand := out.CandidateAPIs[0]
+	if cand.ItemsPath != "/jobStore/items" || cand.SampleFields["jobId"] == "" || cand.SampleFields["salary"] != "string" {
+		t.Fatalf("unexpected SSR state candidate summary: %+v", cand)
+	}
+}

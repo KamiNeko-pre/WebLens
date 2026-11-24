@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gorelay/internal/acquisition"
+	"gorelay/internal/contract"
 	"gorelay/internal/engine"
 )
 
@@ -63,6 +64,9 @@ func (c *RunnerClient) ShareSnapshots(ctx context.Context, snapshots map[string]
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
+	if tid := contract.TraceIDFromContext(ctx); tid != "" {
+		req.Header.Set(contract.TraceIDHeader, tid)
+	}
 	client := *c.client
 	client.Timeout = 0
 	resp, err := client.Do(req)
@@ -132,6 +136,9 @@ func (c *RunnerClient) executeOnce(ctx context.Context, in Request, payload []by
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
+	if tid := contract.TraceIDFromContext(ctx); tid != "" {
+		req.Header.Set(contract.TraceIDHeader, tid)
+	}
 	if batch != "" {
 		req.Header.Set(SnapshotBatchHeader, batch)
 	}

@@ -54,6 +54,7 @@ type ProjectedRow struct {
 	EntityKey   string
 	ContentHash string
 	SourceURL   string
+	EvidenceURL string
 	Payload     map[string]any
 	PayloadJSON string
 }
@@ -82,6 +83,10 @@ func SanitizeAndProject(row map[string]any, schema contract.OutputSchema) Projec
 		srcURL = strings.TrimSpace(raw)
 		projected["source_url"] = srcURL
 	}
+	var evidenceURL string
+	if raw, ok := row["_evidence_url"].(string); ok && strings.TrimSpace(raw) != "" {
+		evidenceURL = strings.TrimSpace(raw)
+	}
 
 	entityKey := computeEntityKey(projected, row, schema.EntityKeys, srcURL)
 	contentHash := contract.HashJSON(projected)
@@ -91,6 +96,7 @@ func SanitizeAndProject(row map[string]any, schema contract.OutputSchema) Projec
 		EntityKey:   entityKey,
 		ContentHash: contentHash,
 		SourceURL:   srcURL,
+		EvidenceURL: evidenceURL,
 		Payload:     projected,
 		PayloadJSON: string(rawJSON),
 	}

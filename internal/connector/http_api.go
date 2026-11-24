@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gorelay/internal/acquisition"
+	"gorelay/internal/contract"
 	"gorelay/internal/engine"
 	"gorelay/internal/fetchgov"
 	"gorelay/internal/pipeline"
@@ -147,6 +148,9 @@ func executeHTTPAPIWithFetch(
 		dec.UseNumber()
 		var root any
 		if err := dec.Decode(&root); err != nil {
+			if soft := pipeline.CheckSilentDrift(nil, contract.OutputSchema{}, []acquisition.Response{resp}, false); soft != nil && soft.Code == "SOFT_BLOCK_PAGE" {
+				return allRows, allEvidence, nil
+			}
 			return allRows, allEvidence, fmt.Errorf("http_api invalid JSON from %s: %w", targetURL, err)
 		}
 
@@ -299,6 +303,9 @@ func extractAPIRows(root any, spec APISpec, sourceURL string) ([]map[string]any,
 		}
 		if _, hasURL := row["source_url"]; !hasURL {
 			row["source_url"] = sourceURL
+		}
+		if _, hasEv := row["_evidence_url"]; !hasEv {
+			row["_evidence_url"] = sourceURL
 		}
 		out = append(out, row)
 	}

@@ -23,17 +23,20 @@ func SetupRouter(services ...*connector.Service) *gin.Engine {
 	r.StaticFile("/evidence", "./web/evidence.html")
 	r.GET("/healthz", func(c *gin.Context) { c.Status(200) })
 
+	tracer := mcpserver.NewTraceStore(512)
 	if connSvc != nil {
 		publicBaseURL := strings.TrimSpace(os.Getenv("GORELAY_PUBLIC_BASE_URL"))
-		mcpHandler := mcpserver.NewHandler(mcpserver.ConnectorBackend{Service: connSvc}, publicBaseURL)
+		mcpHandler := mcpserver.NewHandlerWithTracer(mcpserver.ConnectorBackend{Service: connSvc}, publicBaseURL, tracer)
 		r.Any("/mcp", adminAuthMiddleware(), gin.WrapH(mcpHandler))
 	}
 
-	h := handler.V2Handler{Service: connSvc}
+	h := handler.V2Handler{Service: connSvc, Tracer: tracer}
 	v1 := r.Group("/api/v1")
 	{
 		v1.GET("/connectors", adminAuthMiddleware(), h.ListConnectors)
 		v1.GET("/metrics/summary", adminAuthMiddleware(), h.MetricsSummary)
+		v1.GET("/traces", adminAuthMiddleware(), h.ListTraces)
+		v1.GET("/traces/:trace_id", adminAuthMiddleware(), h.GetTrace)
 		v1.GET("/drift-events", adminAuthMiddleware(), h.ListDriftEvents)
 		v1.GET("/sources/:id/export", adminAuthMiddleware(), h.ExportSource)
 		v1.GET("/jobs/:id", adminAuthMiddleware(), h.GetJob)

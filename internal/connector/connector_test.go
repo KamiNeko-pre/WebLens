@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -131,7 +132,10 @@ func TestConnectorServiceFullLifecycleDB(t *testing.T) {
 	}
 	prevDB := repository.DB
 	repository.DB = db
-	t.Cleanup(func() { repository.DB = prevDB })
+	t.Cleanup(func() {
+		repository.FlushTaskEvents()
+		repository.DB = prevDB
+	})
 
 	var simulateDrift atomic.Bool
 	var upstreamHits atomic.Int32
@@ -163,6 +167,11 @@ func TestConnectorServiceFullLifecycleDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		svc.WaitTelemetry()
+		svc.Pipeline.WaitSnapshots()
+		gov.Close()
+	})
 	svc.InlineExec = func(ctx context.Context, taskID uint64) error {
 		tRow, err := repository.GetCrawlTask(ctx, taskID)
 		if err != nil {
@@ -285,7 +294,7 @@ func TestTrialOutcomeSingleFetchAndMultiPageResume(t *testing.T) {
 		FieldMapping: map[string]string{"id": "/id", "title": "/title"},
 		Pagination:   "none",
 	}
-	singleOutcome, err := svc.validateAPITrial(context.Background(), singleSpec, nil, "", schema)
+	singleOutcome, err := svc.validateAPITrial(context.Background(), singleSpec, nil, "", schema, false)
 	if err != nil || singleOutcome.NextCursor != nil || len(singleOutcome.Rows) != 1 || hits.Load() != 1 {
 		t.Fatalf("unexpected single-page trial outcome: %+v hits=%d err=%v", singleOutcome, hits.Load(), err)
 	}
@@ -302,7 +311,7 @@ func TestTrialOutcomeSingleFetchAndMultiPageResume(t *testing.T) {
 		NextCursorPath: "/has_more",
 		MaxPages:       2,
 	}
-	multiOutcome, err := svc.validateAPITrial(context.Background(), multiSpec, nil, "", schema)
+	multiOutcome, err := svc.validateAPITrial(context.Background(), multiSpec, nil, "", schema, false)
 	if err != nil || multiOutcome.NextCursor == nil || len(multiOutcome.Rows) != 1 || hits.Load() != 1 {
 		t.Fatalf("unexpected multi-page trial outcome: %+v hits=%d err=%v", multiOutcome, hits.Load(), err)
 	}
@@ -323,7 +332,7 @@ local data = json_decode(body)
 checkpoint.save({next_page = 2}, data.items)
 return true, {items = {}}
 `
-	luaOutcome, err := svc.validateLuaTrial(context.Background(), "https://api.example.com/items", luaCode, nil, "", schema)
+	luaOutcome, err := svc.validateLuaTrial(context.Background(), "https://api.example.com/items", luaCode, nil, "", schema, false)
 	if err != nil || len(luaOutcome.Rows) != 1 || luaOutcome.Rows[0]["id"] != "p1" || luaOutcome.NextCursor == nil {
 		t.Fatalf("lua trial failed to capture checkpointed rows/cursor: %+v err=%v", luaOutcome, err)
 	}
@@ -370,7 +379,10 @@ func TestReceiptModeQueryPushdownTargetOverrideAndProbeReuseDB(t *testing.T) {
 	}
 	prevDB := repository.DB
 	repository.DB = db
-	t.Cleanup(func() { repository.DB = prevDB })
+	t.Cleanup(func() {
+		repository.FlushTaskEvents()
+		repository.DB = prevDB
+	})
 
 	var upstreamHits atomic.Int32
 	cfg := fetchgov.DefaultConfig()
@@ -406,6 +418,11 @@ func TestReceiptModeQueryPushdownTargetOverrideAndProbeReuseDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		svc.WaitTelemetry()
+		svc.Pipeline.WaitSnapshots()
+		gov.Close()
+	})
 	svc.InlineExec = func(ctx context.Context, taskID uint64) error {
 		tRow, err := repository.GetCrawlTask(ctx, taskID)
 		if err != nil {
@@ -559,7 +576,10 @@ func TestMultiPageTrialMinRowsAndMultiQueryViews(t *testing.T) {
 	}
 	prevDB := repository.DB
 	repository.DB = db
-	t.Cleanup(func() { repository.DB = prevDB })
+	t.Cleanup(func() {
+		repository.FlushTaskEvents()
+		repository.DB = prevDB
+	})
 
 	var pageHits atomic.Int32
 	cfg := fetchgov.DefaultConfig()
@@ -603,6 +623,11 @@ func TestMultiPageTrialMinRowsAndMultiQueryViews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		svc.WaitTelemetry()
+		svc.Pipeline.WaitSnapshots()
+		gov.Close()
+	})
 	svc.InlineExec = func(ctx context.Context, taskID uint64) error {
 		tRow, err := repository.GetCrawlTask(ctx, taskID)
 		if err != nil {
@@ -706,4 +731,298 @@ func TestMultiPageTrialMinRowsAndMultiQueryViews(t *testing.T) {
 		t.Fatalf("expected full-run min_rows drift on short multi-page connector, got %+v", shortRes)
 	}
 	svc.Pipeline.WaitSnapshots()
+}
+
+func TestParameterizedDiscoveryIsolationHistoricalCSVAndEmptyResultsDB(t *testing.T) {
+	db := testdb.Open(t)
+	if err := repository.AutoMigrate(db, &taskmodel.CrawlTask{}, &taskmodel.TaskOutbox{}, &taskmodel.TaskEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipeline.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	prevDB := repository.DB
+	repository.DB = db
+	t.Cleanup(func() {
+		repository.FlushTaskEvents()
+		repository.DB = prevDB
+	})
+
+	var upstreamHits atomic.Int32
+	var overlapSalary atomic.Int32
+	overlapSalary.Store(25)
+	var wafOnQuery atomic.Bool
+
+	cfg := fetchgov.DefaultConfig()
+	cfg.RespectRobots = false
+	cfg.RequestsPerSec = 200
+	cfg.Burst = 200
+	cfg.RequesterFactory = func(acquisition.Policy) (fetchgov.Requester, error) {
+		return &apiStubRequester{fn: func(_ context.Context, opts acquisition.RequestOptions) (acquisition.Response, error) {
+			upstreamHits.Add(1)
+			u, _ := url.Parse(opts.URL)
+			q := u.Query().Get("query")
+			city := u.Query().Get("city")
+			sal := fmt.Sprintf("%dk", overlapSalary.Load())
+
+			switch q {
+			case "waf_trap":
+				if wafOnQuery.Load() || q == "waf_trap" {
+					return acquisition.Response{
+						Body:    `<html><body><h1>Attention Required! | Cloudflare</h1><p>Verify you are human</p></body></html>`,
+						Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "text/html"}},
+					}, nil
+				}
+			case "empty_body":
+				return acquisition.Response{
+					Body:    "   ",
+					Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "text/html"}},
+				}, nil
+			case "COBOL":
+				return acquisition.Response{
+					Body:    `{"jobs":[]}`,
+					Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+				}, nil
+			case "Go":
+				if city == "beijing" {
+					return acquisition.Response{
+						Body:    `{"jobs":[{"id":"job-bj","title":"Go Beijing Only","salary":"28k"}]}`,
+						Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+					}, nil
+				}
+				return acquisition.Response{
+					Body:    fmt.Sprintf(`{"jobs":[{"id":"job-go-1","title":"Go Runtime Intern","salary":"20k"},{"id":"job-shared","title":"Backend Infra Intern","salary":%q}]}`, sal),
+					Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+				}, nil
+			case "AI":
+				return acquisition.Response{
+					Body:    fmt.Sprintf(`{"jobs":[{"id":"job-shared","title":"Backend Infra Intern","salary":%q},{"id":"job-ai-1","title":"AI Agent Intern","salary":"30k"}]}`, sal),
+					Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+				}, nil
+			}
+			return acquisition.Response{
+				Body:    `{"jobs":[{"id":"job-default","title":"Default Search Result","salary":"22k"}]}`,
+				Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+			}, nil
+		}}, nil
+	}
+	gov, err := fetchgov.NewSafeClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapDir := t.TempDir()
+	svc, err := NewService(db, gov, pipeline.NewStore(db, snapDir), ServiceConfig{SnapshotDir: snapDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		svc.WaitTelemetry()
+		svc.Pipeline.WaitSnapshots()
+		gov.Close()
+	})
+	svc.InlineExec = func(ctx context.Context, taskID uint64) error {
+		tRow, err := repository.GetCrawlTask(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		token, err := repository.ClaimCrawlTask(ctx, tRow, 30*time.Second, false)
+		if err != nil {
+			return err
+		}
+		tRow.RunToken = token
+		tRow.Status = taskmodel.StatusRunning
+		persist, runErr := svc.ExecuteConnectorTask(ctx, tRow)
+		st := taskmodel.StatusSucceeded
+		fcode, lerr := "", ""
+		if runErr != nil {
+			st = taskmodel.StatusFailed
+			lerr = runErr.Error()
+			if errors.Is(runErr, pipeline.ErrSilentDrift) {
+				fcode = "silent_drift"
+			}
+		}
+		return repository.CompleteCrawlTask(ctx, tRow.ID, st, fcode, lerr, time.Now(), token, persist)
+	}
+
+	specJSON, _ := json.Marshal(APISpec{
+		URLTemplate:  "https://jobs.example.com/search?query={query}&city={city}",
+		Method:       http.MethodGet,
+		ItemsPath:    "/jobs",
+		FieldMapping: map[string]string{"id": "/id", "title": "/title", "salary": "/salary"},
+		Pagination:   "none",
+	})
+	inputSchema := json.RawMessage(`{
+		"type":"object",
+		"properties":{"query":{"type":"string"},"city":{"type":"string"}},
+		"required":["query"],
+		"additionalProperties":false
+	}`)
+	outSchema := json.RawMessage(`{
+		"entity_keys":["id"],
+		"fields":[
+			{"name":"id","type":"string","required":true},
+			{"name":"title","type":"string","required":true},
+			{"name":"salary","type":"string","required":true}
+		]
+	}`)
+
+	// 1. Query="Go" (cold deploy): captures job-go-1 and job-shared (25k). ExportURL MUST point to /jobs/{jobID}/export.
+	resGo, err := svc.DeployAndRun(context.Background(), DeployAndRunInput{
+		SourceID:     "job_search",
+		Kind:         KindDiscovery,
+		Executor:     ExecutorHTTPAPI,
+		SpecOrCode:   string(specJSON),
+		InputSchema:  inputSchema,
+		OutputSchema: outSchema,
+		Params:       map[string]any{"query": "Go"},
+		WaitMS:       2000,
+	}, "http://127.0.0.1:8080")
+	if err != nil || resGo.Status != "succeeded" || resGo.Data == nil || resGo.Data.Total != 2 {
+		t.Fatalf("query=Go failed: res=%+v err=%v", resGo, err)
+	}
+	wantJobExport := fmt.Sprintf("/api/v1/jobs/%d/export?format=csv", resGo.JobID)
+	if !strings.HasSuffix(resGo.Data.ExportURLs["csv"], wantJobExport) {
+		t.Fatalf("expected job-scoped export URL %q, got %q", wantJobExport, resGo.Data.ExportURLs["csv"])
+	}
+
+	// 2. Query="AI" with overlapping job-shared (unchanged 25k) MUST NOT hit Go's TTL cache and MUST return [job-shared, job-ai-1].
+	qFilterAll := &pipeline.RecordQuery{Fields: []string{"id", "salary"}, OrderBy: "id", Limit: 10}
+	resAI, err := svc.RunConnector(context.Background(), RunConnectorInput{
+		SourceID:        "job_search",
+		Params:          map[string]any{"query": "AI"},
+		FreshnessTTLSec: 3600,
+		WaitMS:          2000,
+		Query:           qFilterAll,
+	}, "http://127.0.0.1:8080")
+	if err != nil || resAI.HitType == HitCacheHit || resAI.Data == nil || resAI.Data.Total != 2 {
+		t.Fatalf("query=AI should run fresh parameterized job with overlap preserved, got res=%+v err=%v", resAI, err)
+	}
+	if resAI.Data.Records[0]["id"] != "job-ai-1" || resAI.Data.Records[1]["id"] != "job-shared" {
+		t.Fatalf("unexpected records for query=AI: %+v", resAI.Data.Records)
+	}
+
+	// 3. Refresh query="AI" cleanly when unchanged -> MUST still deliver both rows scoped only to AI job (never whole source).
+	resAIUnchanged, err := svc.RunConnector(context.Background(), RunConnectorInput{
+		SourceID:     "job_search",
+		Params:       map[string]any{"query": "AI"},
+		ForceRefresh: true,
+		WaitMS:       2000,
+		Query:        qFilterAll,
+	}, "http://127.0.0.1:8080")
+	if err != nil || resAIUnchanged.Data == nil || resAIUnchanged.Data.Total != 2 || resAIUnchanged.Data.Records[0]["id"] != "job-ai-1" || resAIUnchanged.Data.Records[1]["id"] != "job-shared" {
+		t.Fatalf("unchanged parameterized refresh leaked or dropped rows: %+v err=%v", resAIUnchanged, err)
+	}
+
+	// 4. Update overlapping job-shared (25k -> 35k) via query="AI", then export Job 1 (Go)'s historical CSV -> MUST keep 25k and exclude job-ai-1.
+	overlapSalary.Store(35)
+	resAIUpdated, err := svc.RunConnector(context.Background(), RunConnectorInput{
+		SourceID:     "job_search",
+		Params:       map[string]any{"query": "AI"},
+		ForceRefresh: true,
+		WaitMS:       2000,
+		Query:        qFilterAll,
+	}, "http://127.0.0.1:8080")
+	if err != nil || resAIUpdated.Data == nil || resAIUpdated.Data.Records[1]["salary"] != "35k" {
+		t.Fatalf("expected updated 35k on query=AI, got %+v err=%v", resAIUpdated, err)
+	}
+	_, goCSV, err := svc.Pipeline.ExportRecords(context.Background(), "", resGo.JobID, "csv")
+	if err != nil {
+		t.Fatalf("historical job CSV export failed: %v", err)
+	}
+	if !strings.Contains(goCSV, "job-go-1") || !strings.Contains(goCSV, "job-shared") || !strings.Contains(goCSV, "25k") || strings.Contains(goCSV, "35k") || strings.Contains(goCSV, "job-ai-1") {
+		t.Fatalf("historical job CSV violated isolation or version history:\n%s", goCSV)
+	}
+
+	// 5. Optional parameter isolation: query="Go", city="beijing" vs omitted city (default) MUST NOT mix caches.
+	resBJ, err := svc.RunConnector(context.Background(), RunConnectorInput{
+		SourceID:        "job_search",
+		Params:          map[string]any{"query": "Go", "city": "beijing"},
+		FreshnessTTLSec: 3600,
+		WaitMS:          2000,
+		Query:           qFilterAll,
+	}, "http://127.0.0.1:8080")
+	if err != nil || resBJ.HitType == HitCacheHit || resBJ.Data == nil || resBJ.Data.Total != 1 || resBJ.Data.Records[0]["id"] != "job-bj" {
+		t.Fatalf("expected fresh city=beijing run, got res=%+v err=%v", resBJ, err)
+	}
+	resDefaultCity, err := svc.RunConnector(context.Background(), RunConnectorInput{
+		SourceID:        "job_search",
+		Params:          map[string]any{"query": "Go"},
+		FreshnessTTLSec: 3600,
+		WaitMS:          2000,
+		Query:           qFilterAll,
+	}, "http://127.0.0.1:8080")
+	if err != nil || resDefaultCity.HitType != HitCacheHit || resDefaultCity.Data == nil || resDefaultCity.Data.Total != 2 || resDefaultCity.Data.Records[0]["id"] != "job-go-1" {
+		t.Fatalf("omitting optional city polluted or missed default cache: res=%+v err=%v", resDefaultCity, err)
+	}
+
+	// 6. Legal empty result: 1st run succeeds with 0 rows; 2nd run hits 0-HTTP cache_hit; abnormal soft-block / empty body STILL blocked.
+	hitsBeforeEmpty := upstreamHits.Load()
+	resEmpty1, err := svc.RunConnector(context.Background(), RunConnectorInput{
+		SourceID:        "job_search",
+		Params:          map[string]any{"query": "COBOL"},
+		FreshnessTTLSec: 3600,
+		WaitMS:          2000,
+	}, "http://127.0.0.1:8080")
+	if err != nil || resEmpty1.Status != "succeeded" || resEmpty1.HitType == HitCacheHit || resEmpty1.Data == nil || resEmpty1.Data.Total != 0 {
+		t.Fatalf("expected legal empty run to succeed cleanly with 0 rows, got res=%+v err=%v", resEmpty1, err)
+	}
+	if upstreamHits.Load() != hitsBeforeEmpty+1 {
+		t.Fatalf("expected 1 upstream hit for legal empty query, got %d -> %d", hitsBeforeEmpty, upstreamHits.Load())
+	}
+	resEmpty2, err := svc.RunConnector(context.Background(), RunConnectorInput{
+		SourceID:        "job_search",
+		Params:          map[string]any{"query": "COBOL"},
+		FreshnessTTLSec: 3600,
+		WaitMS:          2000,
+	}, "http://127.0.0.1:8080")
+	if err != nil || resEmpty2.HitType != HitCacheHit || resEmpty2.Data == nil || resEmpty2.Data.Total != 0 || upstreamHits.Load() != hitsBeforeEmpty+1 {
+		t.Fatalf("expected 2nd empty query to hit 0-HTTP cache_hit with 0 rows, got res=%+v hits=%d err=%v", resEmpty2, upstreamHits.Load(), err)
+	}
+
+	wafOnQuery.Store(true)
+	resSoftWAF, _ := svc.RunConnector(context.Background(), RunConnectorInput{
+		SourceID: "job_search",
+		Params:   map[string]any{"query": "waf_trap"},
+		WaitMS:   2000,
+	}, "http://127.0.0.1:8080")
+	if resSoftWAF.Status != "failed" || resSoftWAF.Drift == nil || resSoftWAF.Drift.Code != "SOFT_BLOCK_PAGE" {
+		t.Fatalf("expected soft-block WAF HTML to fail even when allowEmpty=true, got %+v", resSoftWAF)
+	}
+
+	// Repair empty connector state back active to test blank 200 body guard too.
+	_ = svc.RollbackVersion(context.Background(), "job_search", 1)
+	resEmptyBody, _ := svc.RunConnector(context.Background(), RunConnectorInput{
+		SourceID:     "job_search",
+		Params:       map[string]any{"query": "empty_body"},
+		ForceRefresh: true,
+		WaitMS:       2000,
+	}, "http://127.0.0.1:8080")
+	if resEmptyBody.Status != "failed" {
+		t.Fatalf("expected blank 200 body to be rejected rather than treated as legal empty search, got %+v", resEmptyBody)
+	}
+
+	// 7. Legacy pre-upgrade job without job_record_hits and RecordsSaved=0 MUST NOT fall back to dumping the whole source.
+	legacyTask := taskmodel.CrawlTask{
+		RequestKey:       "legacy-zero-hit",
+		URL:              "https://jobs.example.com/search?query=legacy",
+		SourceID:         "job_search",
+		ConnectorVersion: 1,
+		Executor:         ExecutorHTTPAPI,
+		HitsTracked:      false,
+		RecordsSaved:     0,
+		Status:           taskmodel.StatusSucceeded,
+	}
+	if err := db.Create(&legacyTask).Error; err != nil {
+		t.Fatal(err)
+	}
+	legacyResp, err := svc.BuildJobResponseWithDelivery(context.Background(), legacyTask.ID, "", "http://127.0.0.1:8080", nil, nil, false)
+	if err != nil || legacyResp.Data == nil || legacyResp.Data.Total != 0 || len(legacyResp.Data.ExportURLs) != 0 || !strings.Contains(legacyResp.Data.Summary, "legacy_unreconstructable") {
+		t.Fatalf("expected explicit legacy_unreconstructable notice with 0 rows and no fallback dump, got %+v err=%v", legacyResp, err)
+	}
+	if _, _, expErr := svc.Pipeline.ExportRecords(context.Background(), "", legacyTask.ID, "csv"); expErr == nil {
+		t.Fatal("expected ExportRecords to reject unreconstructable legacy job rather than returning misleading CSV")
+	}
 }

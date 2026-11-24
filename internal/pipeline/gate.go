@@ -74,12 +74,22 @@ func detectSoftBlock(evidence []acquisition.Response) *DriftDiagnosis {
 		"cf-browser-verification",
 		"g-recaptcha",
 		"rate limit exceeded",
+		"please log in to continue",
+		"sign in to continue",
+		"请先登录",
 	}
 	for _, ev := range evidence {
 		if ev.Receipt.Status == 401 || ev.Receipt.Status == 403 || ev.Receipt.Status == 429 {
 			return &DriftDiagnosis{
 				Code:       "SOFT_HTTP_BLOCK",
 				Reason:     fmt.Sprintf("upstream returned HTTP %d with 0 extracted rows", ev.Receipt.Status),
+				HTTPStatus: ev.Receipt.Status,
+			}
+		}
+		if strings.TrimSpace(ev.Body) == "" {
+			return &DriftDiagnosis{
+				Code:       "SOFT_BLOCK_PAGE",
+				Reason:     "upstream returned empty response body with 0 extracted rows",
 				HTTPStatus: ev.Receipt.Status,
 			}
 		}

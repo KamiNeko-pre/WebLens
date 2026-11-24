@@ -7,6 +7,7 @@ import "time"
 type CrawlTask struct {
 	ID                uint64     `json:"id" gorm:"primaryKey;autoIncrement"`
 	RequestKey        string     `json:"request_key" gorm:"type:varchar(128);not null;uniqueIndex"`
+	TraceID           string     `json:"trace_id,omitempty" gorm:"size:64;index"`
 	URL               string     `json:"url" gorm:"type:text;not null"`
 	SourceID          string     `json:"source_id,omitempty" gorm:"size:64;index"`
 	ConnectorVersion  int        `json:"connector_version,omitempty"`
@@ -15,6 +16,7 @@ type CrawlTask struct {
 	ParamsJSON        string     `json:"params_json,omitempty" gorm:"type:longtext"`
 	CheckpointJSON    string     `json:"checkpoint_json,omitempty" gorm:"type:longtext"`
 	HitType           string     `json:"hit_type,omitempty" gorm:"size:32"`
+	HitsTracked       bool       `json:"hits_tracked" gorm:"not null;default:false"`
 	RecordsSaved      int        `json:"records_saved" gorm:"not null;default:0"`
 	LatencyMS         int64      `json:"latency_ms" gorm:"not null;default:0"`
 	Cancelled         bool       `json:"cancelled" gorm:"not null;default:false"`

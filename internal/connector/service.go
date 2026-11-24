@@ -34,6 +34,17 @@ type ServiceConfig struct {
 	SnapshotDir        string
 }
 
+type dedupFlight struct {
+	done   chan struct{}
+	taskID uint64
+	found  bool
+	err    error
+}
+
+type taskWaiter struct {
+	done chan struct{}
+}
+
 type Service struct {
 	DB          *gorm.DB
 	Cfg         ServiceConfig
@@ -47,6 +58,144 @@ type Service struct {
 	luaLimits  engine.ProgramLimits
 	canaryMu   sync.Mutex
 	canaryStop context.CancelFunc
+
+	// In-process singleflight coalescing for dedupKey admission + shared per-taskID pollers.
+	dedupMu      sync.Mutex
+	dedupFlights map[string]*dedupFlight
+
+	waitMu      sync.Mutex
+	taskWaiters map[uint64]*taskWaiter
+
+	// Immutable version input-schema & version-stamped latest-job metadata caches.
+	metaMu          sync.RWMutex
+	verInputSchemas map[string]string
+	latestJobIDs    map[string]uint64
+
+	// Non-blocking coalesced cache-hit telemetry flusher (removes hot-row write locks from read path).
+	teleMu         sync.Mutex
+	pendingReuse   map[string]int
+	pendingMetrics []ExecutionMetric
+	teleFlushing   bool
+	teleWG         sync.WaitGroup
+}
+
+// WaitTelemetry blocks until any in-flight coalesced telemetry batch finishes flushing.
+func (s *Service) WaitTelemetry() {
+	if s == nil {
+		return
+	}
+	s.teleWG.Wait()
+}
+
+func (s *Service) getVersionInputSchema(ctx context.Context, sourceID string, version int) (string, error) {
+	key := fmt.Sprintf("%s:%d", sourceID, version)
+	s.metaMu.RLock()
+	if schema, ok := s.verInputSchemas[key]; ok {
+		s.metaMu.RUnlock()
+		return schema, nil
+	}
+	s.metaMu.RUnlock()
+
+	var ver ConnectorVersion
+	if err := s.DB.WithContext(ctx).Select("input_schema").First(&ver, "source_id = ? AND version = ?", sourceID, version).Error; err != nil {
+		return "", err
+	}
+	s.metaMu.Lock()
+	if s.verInputSchemas == nil {
+		s.verInputSchemas = make(map[string]string, 32)
+	}
+	if len(s.verInputSchemas) >= 256 {
+		for k := range s.verInputSchemas {
+			delete(s.verInputSchemas, k)
+			break
+		}
+	}
+	s.verInputSchemas[key] = ver.InputSchema
+	s.metaMu.Unlock()
+	return ver.InputSchema, nil
+}
+
+func (s *Service) getLatestSucceededJobID(ctx context.Context, sourceID, versionStamp string) uint64 {
+	key := sourceID + "|" + versionStamp
+	s.metaMu.RLock()
+	if id, ok := s.latestJobIDs[key]; ok {
+		s.metaMu.RUnlock()
+		return id
+	}
+	s.metaMu.RUnlock()
+
+	var latestTask taskmodel.CrawlTask
+	_ = s.DB.WithContext(ctx).Select("id").
+		Where("source_id = ? AND status = ?", sourceID, taskmodel.StatusSucceeded).
+		Order("id DESC").First(&latestTask).Error
+
+	s.metaMu.Lock()
+	if s.latestJobIDs == nil {
+		s.latestJobIDs = make(map[string]uint64, 32)
+	}
+	if len(s.latestJobIDs) >= 256 {
+		for k := range s.latestJobIDs {
+			delete(s.latestJobIDs, k)
+			break
+		}
+	}
+	s.latestJobIDs[key] = latestTask.ID
+	s.metaMu.Unlock()
+	return latestTask.ID
+}
+
+func (s *Service) recordCacheHitAsync(sourceID string, jobID uint64, executor string, latencyMS int64, savedRows int) {
+	s.teleMu.Lock()
+	if s.pendingReuse == nil {
+		s.pendingReuse = make(map[string]int, 16)
+	}
+	s.pendingReuse[sourceID]++
+	if len(s.pendingMetrics) < 512 {
+		s.pendingMetrics = append(s.pendingMetrics, ExecutionMetric{
+			SourceID:  sourceID,
+			JobID:     jobID,
+			HitType:   HitCacheHit,
+			Executor:  executor,
+			LatencyMS: latencyMS,
+			SavedRows: savedRows,
+		})
+	}
+	if s.teleFlushing {
+		s.teleMu.Unlock()
+		return
+	}
+	s.teleFlushing = true
+	s.teleWG.Add(1)
+	s.teleMu.Unlock()
+
+	go func() {
+		defer s.teleWG.Done()
+		for {
+			time.Sleep(50 * time.Millisecond)
+			s.teleMu.Lock()
+			reuseBatch := s.pendingReuse
+			metricBatch := s.pendingMetrics
+			if len(reuseBatch) == 0 && len(metricBatch) == 0 {
+				s.teleFlushing = false
+				s.teleMu.Unlock()
+				return
+			}
+			s.pendingReuse = nil
+			s.pendingMetrics = nil
+			s.teleMu.Unlock()
+
+			fctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			now := time.Now().UTC()
+			for sid, delta := range reuseBatch {
+				_ = s.DB.WithContext(fctx).Model(&Connector{}).Where("source_id = ?", sid).
+					Updates(map[string]any{"reuse_count": gorm.Expr("reuse_count + ?", delta), "last_used_at": now}).Error
+			}
+			if len(metricBatch) > 0 {
+				_ = s.DB.WithContext(fctx).CreateInBatches(&metricBatch, 100).Error
+			}
+			cancel()
+		}
+	}()
 }
 
 func Migrate(db *gorm.DB) error {
@@ -332,6 +481,8 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 	if err != nil {
 		return ExecutionResponse{}, err
 	}
+	parameterized := in.Kind == KindDiscovery || len(in.Params) > 0 || contract.HasDeclaredParameters([]byte(normInJSON))
+	allowLegalEmpty := parameterized && parsedOut.MinRows == 0
 
 	targetURL := strings.TrimSpace(in.TargetURL)
 	var domain string
@@ -347,7 +498,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 		if targetURL == "" {
 			targetURL = spec.URLTemplate
 		}
-		trial, err = s.validateAPITrial(ctx, spec, in.Params, in.AuthProfile, parsedOut)
+		trial, err = s.validateAPITrial(ctx, spec, in.Params, in.AuthProfile, parsedOut, allowLegalEmpty)
 		if err != nil {
 			res := s.intactStateResponse(ctx, in.SourceID, "failed", err.Error())
 			res.Drift = trial.Drift
@@ -360,7 +511,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 		if targetURL == "" {
 			return ExecutionResponse{}, fmt.Errorf("target_url is required for lua_sandbox")
 		}
-		trial, err = s.validateLuaTrial(ctx, targetURL, in.SpecOrCode, in.Params, in.AuthProfile, parsedOut)
+		trial, err = s.validateLuaTrial(ctx, targetURL, in.SpecOrCode, in.Params, in.AuthProfile, parsedOut, allowLegalEmpty)
 		if err != nil {
 			res := s.intactStateResponse(ctx, in.SourceID, "failed", err.Error())
 			res.Drift = trial.Drift
@@ -460,6 +611,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 		dedupKey := contract.HashJSON([]any{in.SourceID, publishedVersion, targetURL, params})
 		taskRow := taskmodel.CrawlTask{
 			RequestKey:       "conn:" + contract.RandomToken(),
+			TraceID:          contract.TraceIDFromContext(ctx),
 			URL:              targetURL,
 			SourceID:         in.SourceID,
 			ConnectorVersion: publishedVersion,
@@ -468,6 +620,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 			ParamsJSON:       string(paramsRaw),
 			CheckpointJSON:   cpJSON,
 			HitType:          hitType,
+			HitsTracked:      true,
 			LatencyMS:        trial.LatencyMS,
 			Status:           taskmodel.StatusQueued,
 			QueuedAt:         &now,
@@ -489,7 +642,8 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 			OutputSchema:     parsedOut,
 			Records:          trial.Rows,
 			Evidence:         trial.Evidence,
-			RequireNonEmpty:  true,
+			AllowEmptyBatch:  allowLegalEmpty,
+			RequireNonEmpty:  !allowLegalEmpty,
 			SkipMinRows:      hasRemainingPages,
 		})
 		if err != nil {
@@ -542,6 +696,9 @@ func (s *Service) RollbackVersion(ctx context.Context, sourceID string, targetVe
 		"consecutive_failures": 0,
 		"last_drift_reason":    "",
 	})
+	if res.Error == nil && s.Pipeline != nil {
+		s.Pipeline.InvalidateSourceCache(sourceID)
+	}
 	return res.Error
 }
 
@@ -554,11 +711,11 @@ func (s *Service) RunConnector(ctx context.Context, in RunConnectorInput, baseUR
 	if conn.Status == StatusDisabled {
 		return ExecutionResponse{}, fmt.Errorf("connector %q is disabled", conn.SourceID)
 	}
-	var ver ConnectorVersion
-	if err := s.DB.WithContext(ctx).First(&ver, "source_id = ? AND version = ?", conn.SourceID, conn.ActiveVersion).Error; err != nil {
+	inputSchema, err := s.getVersionInputSchema(ctx, conn.SourceID, conn.ActiveVersion)
+	if err != nil {
 		return ExecutionResponse{}, err
 	}
-	if err := contract.ValidateParameters(ver.InputSchema, in.Params); err != nil {
+	if err := contract.ValidateParameters(inputSchema, in.Params); err != nil {
 		return ExecutionResponse{}, err
 	}
 	targetURL := strings.TrimSpace(in.TargetURL)
@@ -567,24 +724,55 @@ func (s *Service) RunConnector(ctx context.Context, in RunConnectorInput, baseUR
 		targetURL = conn.URLPattern
 	}
 
+	params := in.Params
+	if params == nil {
+		params = map[string]any{}
+	}
+	parameterized := conn.Kind == KindDiscovery || len(params) > 0 || contract.HasDeclaredParameters([]byte(inputSchema))
+	dedupKey := contract.HashJSON([]any{conn.SourceID, conn.ActiveVersion, targetURL, params})
+
 	// Fast Cache Hit path when requested freshness TTL is satisfied, target_url is not overridden, and source is healthy.
 	if !in.ForceRefresh && !urlOverridden && in.FreshnessTTLSec > 0 && conn.Status == StatusActive && conn.LastVerifiedAt != nil {
-		if time.Since(*conn.LastVerifiedAt) <= time.Duration(in.FreshnessTTLSec)*time.Second {
-			page, err := s.deliverStoredView(ctx, conn.SourceID, 0, in.Cursor, baseURL, in.Query, in.Queries, false)
+		versionStamp := fmt.Sprintf("v%d:%d", conn.ActiveVersion, conn.LastVerifiedAt.UnixNano())
+		if parameterized {
+			var cachedTask taskmodel.CrawlTask
+			if s.DB.WithContext(ctx).
+				Where("source_id = ? AND connector_version = ? AND active_dedup_key = ? AND status = ?",
+					conn.SourceID, conn.ActiveVersion, dedupKey, taskmodel.StatusSucceeded).
+				Order("id DESC").First(&cachedTask).Error == nil {
+				ts := cachedTask.FinishedAt
+				if ts == nil {
+					ts = &cachedTask.UpdatedAt
+				}
+				if ts != nil && time.Since(*ts) <= time.Duration(in.FreshnessTTLSec)*time.Second {
+					paramStamp := fmt.Sprintf("v%d:job%d:%d", conn.ActiveVersion, cachedTask.ID, conn.LastVerifiedAt.UnixNano())
+					page, err := s.deliverStoredViewStamped(ctx, conn.SourceID, cachedTask.ID, paramStamp, in.Cursor, baseURL, in.Query, in.Queries, false)
+					if err == nil && (cachedTask.HitsTracked || page.Returned > 0 || page.Total > 0 || in.Cursor != "") {
+						elapsed := time.Since(start).Milliseconds()
+						s.recordCacheHitAsync(conn.SourceID, cachedTask.ID, conn.Executor, elapsed, page.Returned)
+						return ExecutionResponse{
+							JobID:         cachedTask.ID,
+							SourceID:      conn.SourceID,
+							Version:       conn.ActiveVersion,
+							ActiveVersion: conn.ActiveVersion,
+							Executor:      conn.Executor,
+							Status:        HitCacheHit,
+							HitType:       HitCacheHit,
+							Terminal:      true,
+							LatencyMS:     elapsed,
+							Data:          &page,
+						}, nil
+					}
+				}
+			}
+		} else if time.Since(*conn.LastVerifiedAt) <= time.Duration(in.FreshnessTTLSec)*time.Second {
+			page, err := s.deliverStoredViewStamped(ctx, conn.SourceID, 0, versionStamp, in.Cursor, baseURL, in.Query, in.Queries, false)
 			if err == nil && (page.Returned > 0 || page.Total > 0 || in.Cursor != "") {
-				var latestTask taskmodel.CrawlTask
-				_ = s.DB.WithContext(ctx).Select("id").
-					Where("source_id = ? AND status = ?", conn.SourceID, taskmodel.StatusSucceeded).
-					Order("id DESC").First(&latestTask).Error
+				latestJobID := s.getLatestSucceededJobID(ctx, conn.SourceID, versionStamp)
 				elapsed := time.Since(start).Milliseconds()
-				_ = s.DB.WithContext(ctx).Model(&Connector{}).Where("source_id = ?", conn.SourceID).
-					Updates(map[string]any{"reuse_count": gorm.Expr("reuse_count + 1"), "last_used_at": time.Now().UTC()}).Error
-				_ = s.DB.WithContext(ctx).Create(&ExecutionMetric{
-					SourceID: conn.SourceID, JobID: latestTask.ID, HitType: HitCacheHit, Executor: conn.Executor,
-					LatencyMS: elapsed, SavedRows: page.Returned,
-				}).Error
+				s.recordCacheHitAsync(conn.SourceID, latestJobID, conn.Executor, elapsed, page.Returned)
 				return ExecutionResponse{
-					JobID:         latestTask.ID,
+					JobID:         latestJobID,
 					SourceID:      conn.SourceID,
 					Version:       conn.ActiveVersion,
 					ActiveVersion: conn.ActiveVersion,
@@ -636,11 +824,49 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 	}
 	dedupKey := contract.HashJSON([]any{sourceID, version, targetURL, params})
 
-	// Singleflight dedup across concurrent host sessions for active identical jobs.
+	// In-process flight leader collapses concurrent bursts (e.g. 200 callers) to 1 DB lookup+insert
+	// without holding a blocking lock across N serialized MySQL SELECTs.
+	s.dedupMu.Lock()
+	if s.dedupFlights == nil {
+		s.dedupFlights = make(map[string]*dedupFlight)
+	}
+	if active, ok := s.dedupFlights[dedupKey]; ok {
+		s.dedupMu.Unlock()
+		select {
+		case <-active.done:
+		case <-ctx.Done():
+			return ExecutionResponse{}, ctx.Err()
+		}
+		if active.err != nil {
+			return ExecutionResponse{}, active.err
+		}
+		res, waitErr := s.waitForTask(ctx, active.taskID, waitMS, baseURL, query, queries)
+		res.Deduplicated = true
+		return res, waitErr
+	}
+
+	flight := &dedupFlight{done: make(chan struct{})}
+	s.dedupFlights[dedupKey] = flight
+	s.dedupMu.Unlock()
+
+	finishFlight := func() {
+		s.dedupMu.Lock()
+		if s.dedupFlights[dedupKey] == flight {
+			delete(s.dedupFlights, dedupKey)
+		}
+		s.dedupMu.Unlock()
+		close(flight.done)
+	}
+
+	admitCtx, admitCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	var existing taskmodel.CrawlTask
-	if err := s.DB.WithContext(ctx).
+	if err := s.DB.WithContext(admitCtx).
 		Where("active_dedup_key = ? AND status IN ?", dedupKey, []taskmodel.Status{taskmodel.StatusPending, taskmodel.StatusQueued, taskmodel.StatusRunning}).
 		Order("id DESC").First(&existing).Error; err == nil {
+		admitCancel()
+		flight.taskID = existing.ID
+		flight.found = true
+		finishFlight()
 		res, waitErr := s.waitForTask(ctx, existing.ID, waitMS, baseURL, query, queries)
 		res.Deduplicated = true
 		return res, waitErr
@@ -648,6 +874,7 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 
 	taskRow := taskmodel.CrawlTask{
 		RequestKey:       "conn:" + contract.RandomToken(),
+		TraceID:          contract.TraceIDFromContext(ctx),
 		URL:              targetURL,
 		SourceID:         sourceID,
 		ConnectorVersion: version,
@@ -655,10 +882,18 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 		ActiveDedupKey:   dedupKey,
 		ParamsJSON:       string(paramsRaw),
 		HitType:          hitType,
+		HitsTracked:      true,
 	}
-	if err := repository.CreateQueuedCrawlTaskWithOutboxOn(ctx, s.DB, &taskRow); err != nil {
+	if err := repository.CreateQueuedCrawlTaskWithOutboxOn(admitCtx, s.DB, &taskRow); err != nil {
+		admitCancel()
+		flight.err = err
+		finishFlight()
 		return ExecutionResponse{}, err
 	}
+	admitCancel()
+	flight.taskID = taskRow.ID
+	finishFlight()
+
 	if s.InlineExec != nil {
 		if execErr := s.InlineExec(ctx, taskRow.ID); execErr != nil {
 			return s.BuildJobResponseWithDelivery(ctx, taskRow.ID, "", baseURL, query, queries, false)
@@ -669,32 +904,78 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 
 func (s *Service) waitForTask(ctx context.Context, taskID uint64, waitMS int, baseURL string, query *pipeline.RecordQuery, queries map[string]*pipeline.RecordQuery) (ExecutionResponse, error) {
 	if waitMS > 0 {
-		deadline := time.Now().Add(time.Duration(waitMS) * time.Millisecond)
-		for time.Now().Before(deadline) {
-			var cur taskmodel.CrawlTask
-			if err := s.DB.WithContext(ctx).First(&cur, taskID).Error; err == nil && cur.Status.IsTerminal() {
-				return s.BuildJobResponseWithDelivery(ctx, taskID, "", baseURL, query, queries, false)
-			}
-			select {
-			case <-ctx.Done():
-				return s.BuildJobResponseWithDelivery(context.Background(), taskID, "", baseURL, query, queries, false)
-			case <-time.After(20 * time.Millisecond):
-			}
+		ch := s.sharedTaskTerminalChan(taskID)
+		timer := time.NewTimer(time.Duration(waitMS) * time.Millisecond)
+		select {
+		case <-ch:
+			timer.Stop()
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return s.BuildJobResponseWithDelivery(context.Background(), taskID, "", baseURL, query, queries, false)
 		}
 	}
 	return s.BuildJobResponseWithDelivery(ctx, taskID, "", baseURL, query, queries, false)
 }
 
+// sharedTaskTerminalChan shares a single DB status poller across all goroutines
+// awaiting the same taskID so N=200 singleflight waiters do not issue N*M MySQL polls.
+func (s *Service) sharedTaskTerminalChan(taskID uint64) <-chan struct{} {
+	s.waitMu.Lock()
+	if s.taskWaiters == nil {
+		s.taskWaiters = make(map[uint64]*taskWaiter)
+	}
+	if w, ok := s.taskWaiters[taskID]; ok {
+		s.waitMu.Unlock()
+		return w.done
+	}
+	w := &taskWaiter{done: make(chan struct{})}
+	s.taskWaiters[taskID] = w
+	s.waitMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.waitMu.Lock()
+			if s.taskWaiters[taskID] == w {
+				delete(s.taskWaiters, taskID)
+			}
+			s.waitMu.Unlock()
+			close(w.done)
+		}()
+		start := time.Now()
+		maxWait := 120 * time.Second
+		for time.Since(start) < maxWait {
+			var cur taskmodel.CrawlTask
+			qctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err := s.DB.WithContext(qctx).Select("status").First(&cur, taskID).Error
+			cancel()
+			if err == nil && cur.Status.IsTerminal() {
+				return
+			}
+			if time.Since(start) < 120*time.Millisecond {
+				time.Sleep(10 * time.Millisecond)
+			} else {
+				time.Sleep(25 * time.Millisecond)
+			}
+		}
+	}()
+	return w.done
+}
+
 func (s *Service) deliverStoredView(ctx context.Context, sourceID string, jobID uint64, cursor, baseURL string, query *pipeline.RecordQuery, queries map[string]*pipeline.RecordQuery, rawPage bool) (pipeline.DeliveredPage, error) {
+	return s.deliverStoredViewStamped(ctx, sourceID, jobID, "", cursor, baseURL, query, queries, rawPage)
+}
+
+func (s *Service) deliverStoredViewStamped(ctx context.Context, sourceID string, jobID uint64, versionStamp, cursor, baseURL string, query *pipeline.RecordQuery, queries map[string]*pipeline.RecordQuery, rawPage bool) (pipeline.DeliveredPage, error) {
 	var (
 		page pipeline.DeliveredPage
 		err  error
 	)
 	switch {
 	case len(queries) > 0:
-		page, err = s.Pipeline.DeliverRecordsMultiQuery(ctx, sourceID, jobID, s.Pipeline.QuerySafetyMaxBytes(), pipeline.DefaultMCPPageSize, baseURL, queries)
+		page, err = s.Pipeline.DeliverRecordsMultiQueryStamped(ctx, sourceID, jobID, versionStamp, s.Pipeline.QuerySafetyMaxBytes(), pipeline.DefaultMCPPageSize, baseURL, queries)
 	case query != nil && !query.IsEmpty():
-		page, err = s.Pipeline.DeliverRecordsPageWithQuery(ctx, sourceID, jobID, cursor, s.Pipeline.QuerySafetyMaxBytes(), pipeline.DefaultMCPPageSize, baseURL, query)
+		page, err = s.Pipeline.DeliverRecordsPageWithQueryStamped(ctx, sourceID, jobID, versionStamp, cursor, s.Pipeline.QuerySafetyMaxBytes(), pipeline.DefaultMCPPageSize, baseURL, query)
 	case rawPage:
 		page, err = s.Pipeline.DeliverRecordsPage(ctx, sourceID, jobID, cursor, pipeline.DefaultMCPResponseMaxBytes, pipeline.DefaultMCPPageSize, baseURL)
 	default:
@@ -759,21 +1040,9 @@ func (s *Service) BuildJobResponseWithDelivery(ctx context.Context, taskID uint6
 		Error:        t.LastError,
 	}
 	if t.Status == taskmodel.StatusSucceeded {
-		jobFilter := t.ID
-		if t.RecordsSaved == 0 {
-			// All rows matched prior content_hash (unchanged warm refresh/rollback):
-			// deliver the source's current active view seamlessly.
-			jobFilter = 0
-		}
-		page, err := s.deliverStoredView(ctx, t.SourceID, jobFilter, cursor, baseURL, query, queries, rawPage)
+		page, err := s.deliverStoredView(ctx, t.SourceID, t.ID, cursor, baseURL, query, queries, rawPage)
 		if err != nil {
 			return out, err
-		}
-		if page.Returned == 0 && page.Total == 0 && jobFilter != 0 && cursor == "" {
-			page, err = s.deliverStoredView(ctx, t.SourceID, 0, cursor, baseURL, query, queries, rawPage)
-			if err != nil {
-				return out, err
-			}
 		}
 		out.Data = &page
 	} else if t.Status == taskmodel.StatusFailed || t.Status == taskmodel.StatusCancelled {
@@ -812,6 +1081,9 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 	if t.SourceID == "" || t.ConnectorVersion <= 0 {
 		return nil, fmt.Errorf("crawl task %d missing source_id or connector_version", t.ID)
 	}
+	if t.TraceID != "" {
+		ctx = contract.WithTraceID(ctx, t.TraceID)
+	}
 	started := time.Now()
 	var ver ConnectorVersion
 	if err := s.DB.WithContext(ctx).First(&ver, "source_id = ? AND version = ?", t.SourceID, t.ConnectorVersion).Error; err != nil {
@@ -828,11 +1100,12 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 
 	var connMeta Connector
 	var isTargetOverride bool
-	if err := s.DB.WithContext(ctx).Select("url_pattern").First(&connMeta, "source_id = ?", t.SourceID).Error; err == nil {
+	if err := s.DB.WithContext(ctx).Select("url_pattern, kind").First(&connMeta, "source_id = ?", t.SourceID).Error; err == nil {
 		if t.URL != "" && connMeta.URLPattern != "" && t.URL != connMeta.URLPattern {
 			isTargetOverride = true
 		}
 	}
+	allowLegalEmpty := (connMeta.Kind == KindDiscovery || len(params) > 0 || contract.HasDeclaredParameters([]byte(ver.InputSchema))) && outSchema.MinRows == 0 && !isTargetOverride
 
 	var batchCount int
 	var totalSaved int
@@ -864,8 +1137,8 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 				}
 			}
 			skipMinRows := isPaginatedAPI || cursor != nil
-			requireNonEmpty := t.RecordsSaved == 0 && batchCount == 1 && cursor == nil
-			saveErr := s.commitBatchCAS(ctx, t, ver, outSchema, cpStr, records, evidence, requireNonEmpty, !isTargetOverride, skipMinRows, &totalSaved)
+			requireNonEmpty := !allowLegalEmpty && t.RecordsSaved == 0 && batchCount == 1 && cursor == nil
+			saveErr := s.commitBatchCAS(ctx, t, ver, outSchema, cpStr, records, evidence, requireNonEmpty, allowLegalEmpty, !isTargetOverride, skipMinRows, &totalSaved)
 			if saveErr != nil {
 				lastBatchErr = saveErr
 			}
@@ -897,6 +1170,11 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 			}
 			return nil, err
 		}
+		if batchCount == 0 {
+			if cerr := s.commitBatchCAS(ctx, t, ver, outSchema, "", finalRows, finalEvidence, !allowLegalEmpty, allowLegalEmpty, !isTargetOverride, false, &totalSaved); cerr != nil {
+				return nil, cerr
+			}
+		}
 		if isPaginatedAPI && outSchema.MinRows > 0 {
 			totalJobRows := t.RecordsSaved + len(finalRows)
 			if totalJobRows < outSchema.MinRows {
@@ -923,7 +1201,7 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 			return nil, err
 		}
 		if batchCount == 0 {
-			if cerr := s.commitBatchCAS(ctx, t, ver, outSchema, "", finalRows, finalEvidence, true, !isTargetOverride, false, &totalSaved); cerr != nil {
+			if cerr := s.commitBatchCAS(ctx, t, ver, outSchema, "", finalRows, finalEvidence, !allowLegalEmpty, allowLegalEmpty, !isTargetOverride, false, &totalSaved); cerr != nil {
 				return nil, cerr
 			}
 		}
@@ -936,7 +1214,8 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 	return func(tx *gorm.DB) error {
 		now := time.Now().UTC()
 		if err := tx.Model(&taskmodel.CrawlTask{}).Where("id = ?", t.ID).Updates(map[string]any{
-			"latency_ms": latencyMS,
+			"latency_ms":   latencyMS,
+			"hits_tracked": true,
 		}).Error; err != nil {
 			return err
 		}
@@ -968,6 +1247,7 @@ func (s *Service) commitBatchCAS(
 	records []map[string]any,
 	evidence []acquisition.Response,
 	requireNonEmpty bool,
+	allowEmpty bool,
 	allowDegrade bool,
 	skipMinRows bool,
 	totalSaved *int,
@@ -988,7 +1268,7 @@ func (s *Service) commitBatchCAS(
 			OutputSchema:     schema,
 			Records:          records,
 			Evidence:         evidence,
-			AllowEmptyBatch:  !requireNonEmpty,
+			AllowEmptyBatch:  allowEmpty || !requireNonEmpty,
 			RequireNonEmpty:  requireNonEmpty,
 			SkipMinRows:      skipMinRows,
 		})
@@ -1083,7 +1363,7 @@ func compactDriftSample(drift *pipeline.DriftDiagnosis) *pipeline.DriftDiagnosis
 	return &cp
 }
 
-func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map[string]any, authProfile string, schema contract.OutputSchema) (trialOutcome, error) {
+func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map[string]any, authProfile string, schema contract.OutputSchema, allowEmpty bool) (trialOutcome, error) {
 	started := time.Now()
 	var nextCursor any
 	cp := &engine.CheckpointHooks{
@@ -1114,7 +1394,7 @@ func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map
 		// full min_rows is enforced once all remaining pages complete in ExecuteConnectorTask.
 		trialSchema.MinRows = 1
 	}
-	if drift := pipeline.CheckSilentDrift(rows, trialSchema, evidence, false); drift != nil {
+	if drift := pipeline.CheckSilentDrift(rows, trialSchema, evidence, allowEmpty); drift != nil {
 		return trialOutcome{Drift: compactDriftSample(drift)}, fmt.Errorf("%s: %s", drift.Code, drift.Reason)
 	}
 	return trialOutcome{
@@ -1125,7 +1405,7 @@ func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map
 	}, nil
 }
 
-func (s *Service) validateLuaTrial(ctx context.Context, targetURL, code string, params map[string]any, authProfile string, schema contract.OutputSchema) (trialOutcome, error) {
+func (s *Service) validateLuaTrial(ctx context.Context, targetURL, code string, params map[string]any, authProfile string, schema contract.OutputSchema, allowEmpty bool) (trialOutcome, error) {
 	started := time.Now()
 	var seedSnaps map[string]acquisition.Response
 	if s.Prober != nil {
@@ -1177,7 +1457,7 @@ func (s *Service) validateLuaTrial(ctx context.Context, targetURL, code string, 
 	if len(rows) == 0 && len(result.CheckpointedItems) > 0 {
 		rows = result.CheckpointedItems
 	}
-	if drift := pipeline.CheckSilentDrift(rows, schema, result.SourceEvidence, false); drift != nil {
+	if drift := pipeline.CheckSilentDrift(rows, schema, result.SourceEvidence, allowEmpty); drift != nil {
 		return trialOutcome{Drift: compactDriftSample(drift)}, fmt.Errorf("%s: %s", drift.Code, drift.Reason)
 	}
 	return trialOutcome{

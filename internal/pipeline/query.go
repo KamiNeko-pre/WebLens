@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 const maxQueryScanRows = 5000
@@ -172,12 +174,124 @@ type decodedRecord struct {
 	obj map[string]any
 }
 
+func decodeSourceRecords(rows []SourceRecord) []decodedRecord {
+	decoded := make([]decodedRecord, len(rows))
+	for i, r := range rows {
+		decoded[i] = decodedRecord{row: r, obj: decodePayloadMap(r.PayloadJSON)}
+	}
+	return decoded
+}
+
+func (s *Store) sourceLoadLock(sourceID string) *sync.Mutex {
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
+	if s.loading == nil {
+		s.loading = make(map[string]*sync.Mutex)
+	}
+	m, ok := s.loading[sourceID]
+	if !ok {
+		m = &sync.Mutex{}
+		s.loading[sourceID] = m
+	}
+	return m
+}
+
+func (s *Store) loadDecodedRecords(ctx context.Context, sourceID string, jobID uint64, versionStamp string) ([]decodedRecord, int64, string, bool, error) {
+	useCache := sourceID != "" && versionStamp != ""
+	cacheKey := sourceID
+	if jobID > 0 {
+		cacheKey = sourceID + "#" + strconv.FormatUint(jobID, 10)
+	}
+	if useCache {
+		s.cacheMu.RLock()
+		if entry := s.rowCache[cacheKey]; entry != nil && entry.versionStamp == versionStamp {
+			dec, tot, notice, unreconstruct := entry.decoded, entry.total, entry.notice, entry.unreconstruct
+			s.cacheMu.RUnlock()
+			return dec, tot, notice, unreconstruct, nil
+		}
+		s.cacheMu.RUnlock()
+
+		// Coalesce concurrent cache misses per scope key so MySQL is scanned once.
+		mu := s.sourceLoadLock(cacheKey)
+		mu.Lock()
+		defer mu.Unlock()
+		s.cacheMu.RLock()
+		if entry := s.rowCache[cacheKey]; entry != nil && entry.versionStamp == versionStamp {
+			dec, tot, notice, unreconstruct := entry.decoded, entry.total, entry.notice, entry.unreconstruct
+			s.cacheMu.RUnlock()
+			return dec, tot, notice, unreconstruct, nil
+		}
+		s.cacheMu.RUnlock()
+	}
+
+	scope, err := s.scopedRecordsQuery(ctx, sourceID, jobID)
+	if err != nil {
+		return nil, 0, "", false, err
+	}
+	if scope.Unreconstruct {
+		return nil, 0, scope.Notice, true, nil
+	}
+	var rows []SourceRecord
+	if err := scope.Query.Select(scope.SelectCols).Order("source_records.id ASC").Limit(maxQueryScanRows).Find(&rows).Error; err != nil {
+		return nil, 0, "", false, err
+	}
+	total := int64(len(rows))
+	if len(rows) == maxQueryScanRows {
+		countScope, err := s.scopedRecordsQuery(ctx, sourceID, jobID)
+		if err != nil {
+			return nil, 0, "", false, err
+		}
+		if err := countScope.Query.Count(&total).Error; err != nil {
+			return nil, 0, "", false, err
+		}
+	}
+	decoded := decodeSourceRecords(rows)
+
+	if useCache {
+		s.cacheMu.Lock()
+		if s.rowCache == nil {
+			s.rowCache = make(map[string]*cachedDecodedSet, 16)
+		}
+		if len(s.rowCache) >= 64 {
+			for k := range s.rowCache {
+				delete(s.rowCache, k)
+				break
+			}
+		}
+		s.rowCache[cacheKey] = &cachedDecodedSet{
+			sourceID:     sourceID,
+			versionStamp: versionStamp,
+			total:        total,
+			decoded:      decoded,
+			notice:       scope.Notice,
+			loadedAt:     time.Now(),
+		}
+		s.cacheMu.Unlock()
+	}
+	return decoded, total, scope.Notice, false, nil
+}
+
 // DeliverRecordsPageWithQuery runs deterministic server-side query pushdown
-// capped to DefaultMCPQueryMaxBytes (3 KiB) to avoid bloating LLM context.
+// capped to DefaultMCPQueryMaxBytes to avoid bloating LLM context.
 func (s *Store) DeliverRecordsPageWithQuery(
 	ctx context.Context,
 	sourceID string,
 	jobID uint64,
+	cursor string,
+	maxBytes, pageSize int,
+	baseURL string,
+	query *RecordQuery,
+) (DeliveredPage, error) {
+	return s.DeliverRecordsPageWithQueryStamped(ctx, sourceID, jobID, "", cursor, maxBytes, pageSize, baseURL, query)
+}
+
+// DeliverRecordsPageWithQueryStamped reuses pre-decoded records when versionStamp matches
+// the connector's latest committed version/timestamp in MySQL (safe across multi-process workers).
+func (s *Store) DeliverRecordsPageWithQueryStamped(
+	ctx context.Context,
+	sourceID string,
+	jobID uint64,
+	versionStamp string,
 	cursor string,
 	maxBytes, pageSize int,
 	baseURL string,
@@ -189,25 +303,46 @@ func (s *Store) DeliverRecordsPageWithQuery(
 	if err := query.Validate(); err != nil {
 		return DeliveredPage{}, err
 	}
-
-	dbq := s.currentSourceQuery(ctx, sourceID, jobID)
-	var total int64
-	if err := dbq.Count(&total).Error; err != nil {
+	decoded, total, notice, unreconstruct, err := s.loadDecodedRecords(ctx, sourceID, jobID, versionStamp)
+	if err != nil {
 		return DeliveredPage{}, err
 	}
-	var rows []SourceRecord
-	if err := dbq.Order("id ASC").Limit(maxQueryScanRows).Find(&rows).Error; err != nil {
+	if unreconstruct {
+		return DeliveredPage{SourceID: sourceID, JobID: jobID, Mode: "query", Records: []map[string]any{}, Summary: notice}, nil
+	}
+	page, err := applyDecodedRecordQuery(decoded, total, sourceID, jobID, cursor, maxBytes, pageSize, baseURL, query)
+	if err != nil {
 		return DeliveredPage{}, err
 	}
-	return ApplyRecordQuery(rows, total, sourceID, jobID, cursor, maxBytes, pageSize, baseURL, query)
+	if notice != "" {
+		if page.Summary != "" {
+			page.Summary = notice + " " + page.Summary
+		} else {
+			page.Summary = notice
+		}
+	}
+	return page, nil
 }
 
 // DeliverRecordsMultiQuery runs up to MaxMCPMultiQueries named RecordQuery views in a single
-// MySQL read, bounding the combined payload to DefaultMCPMultiQueryMaxBytes (4 KiB).
+// read, bounding the combined payload to DefaultMCPMultiQueryMaxBytes.
 func (s *Store) DeliverRecordsMultiQuery(
 	ctx context.Context,
 	sourceID string,
 	jobID uint64,
+	maxBytes, pageSize int,
+	baseURL string,
+	queries map[string]*RecordQuery,
+) (DeliveredPage, error) {
+	return s.DeliverRecordsMultiQueryStamped(ctx, sourceID, jobID, "", maxBytes, pageSize, baseURL, queries)
+}
+
+// DeliverRecordsMultiQueryStamped runs named views against version-stamped pre-decoded records.
+func (s *Store) DeliverRecordsMultiQueryStamped(
+	ctx context.Context,
+	sourceID string,
+	jobID uint64,
+	versionStamp string,
 	maxBytes, pageSize int,
 	baseURL string,
 	queries map[string]*RecordQuery,
@@ -226,23 +361,43 @@ func (s *Store) DeliverRecordsMultiQuery(
 			return DeliveredPage{}, fmt.Errorf("queries[%q]: %w", name, err)
 		}
 	}
-
-	dbq := s.currentSourceQuery(ctx, sourceID, jobID)
-	var total int64
-	if err := dbq.Count(&total).Error; err != nil {
+	decoded, total, notice, unreconstruct, err := s.loadDecodedRecords(ctx, sourceID, jobID, versionStamp)
+	if err != nil {
 		return DeliveredPage{}, err
 	}
-	var rows []SourceRecord
-	if err := dbq.Order("id ASC").Limit(maxQueryScanRows).Find(&rows).Error; err != nil {
+	if unreconstruct {
+		return DeliveredPage{SourceID: sourceID, JobID: jobID, Mode: "multi_query", Views: map[string]*QueryView{}, Summary: notice}, nil
+	}
+	page, err := applyDecodedRecordQueries(decoded, total, sourceID, jobID, maxBytes, pageSize, baseURL, queries)
+	if err != nil {
 		return DeliveredPage{}, err
 	}
-	return ApplyRecordQueries(rows, total, sourceID, jobID, maxBytes, pageSize, baseURL, queries)
+	if notice != "" {
+		if page.Summary != "" {
+			page.Summary = notice + " " + page.Summary
+		} else {
+			page.Summary = notice
+		}
+	}
+	return page, nil
 }
 
 // ApplyRecordQueries evaluates multiple named RecordQuery views deterministically over rows.
 // Pure aggregate/extract views run first so their minimal footprint never starves row-returning views.
 func ApplyRecordQueries(
 	rows []SourceRecord,
+	total int64,
+	sourceID string,
+	jobID uint64,
+	maxBytes, pageSize int,
+	baseURL string,
+	queries map[string]*RecordQuery,
+) (DeliveredPage, error) {
+	return applyDecodedRecordQueries(decodeSourceRecords(rows), total, sourceID, jobID, maxBytes, pageSize, baseURL, queries)
+}
+
+func applyDecodedRecordQueries(
+	decoded []decodedRecord,
 	total int64,
 	sourceID string,
 	jobID uint64,
@@ -296,7 +451,7 @@ func ApplyRecordQueries(
 	// Pass 1: pure aggregate / URL-extract views (typically 50–350 B each).
 	for _, k := range aggKeys {
 		q := queries[k]
-		sub, snapIdxs, err := evalRecordQuery(rows, total, sourceID, jobID, "", remaining, pageSize, q, reg)
+		sub, snapIdxs, err := evalDecodedRecordQuery(decoded, total, sourceID, jobID, "", remaining, pageSize, q, reg)
 		if err != nil {
 			return DeliveredPage{}, fmt.Errorf("queries[%q]: %w", k, err)
 		}
@@ -327,7 +482,7 @@ func ApplyRecordQueries(
 		if viewBudget < 512 {
 			viewBudget = 512
 		}
-		sub, snapIdxs, err := evalRecordQuery(rows, total, sourceID, jobID, "", viewBudget, pageSize, q, reg)
+		sub, snapIdxs, err := evalDecodedRecordQuery(decoded, total, sourceID, jobID, "", viewBudget, pageSize, q, reg)
 		if err != nil {
 			return DeliveredPage{}, fmt.Errorf("queries[%q]: %w", k, err)
 		}
@@ -381,8 +536,21 @@ func ApplyRecordQuery(
 	baseURL string,
 	query *RecordQuery,
 ) (DeliveredPage, error) {
+	return applyDecodedRecordQuery(decodeSourceRecords(rows), total, sourceID, jobID, cursor, maxBytes, pageSize, baseURL, query)
+}
+
+func applyDecodedRecordQuery(
+	decoded []decodedRecord,
+	total int64,
+	sourceID string,
+	jobID uint64,
+	cursor string,
+	maxBytes, pageSize int,
+	baseURL string,
+	query *RecordQuery,
+) (DeliveredPage, error) {
 	reg := newSnapRegistry()
-	page, snapIdxs, err := evalRecordQuery(rows, total, sourceID, jobID, cursor, maxBytes, pageSize, query, reg)
+	page, snapIdxs, err := evalDecodedRecordQuery(decoded, total, sourceID, jobID, cursor, maxBytes, pageSize, query, reg)
 	if err != nil {
 		return DeliveredPage{}, err
 	}
@@ -400,8 +568,8 @@ func ApplyRecordQuery(
 	return page, nil
 }
 
-func evalRecordQuery(
-	rows []SourceRecord,
+func evalDecodedRecordQuery(
+	decoded []decodedRecord,
 	total int64,
 	sourceID string,
 	jobID uint64,
@@ -431,11 +599,10 @@ func evalRecordQuery(
 		}
 	}
 
-	matched := make([]decodedRecord, 0, len(rows))
-	for _, r := range rows {
-		obj := decodePayloadMap(r.PayloadJSON)
-		if matchAllConditions(obj, query.Where, compiledWhere) {
-			matched = append(matched, decodedRecord{row: r, obj: obj})
+	matched := make([]decodedRecord, 0, len(decoded))
+	for _, item := range decoded {
+		if matchAllConditions(item.obj, query.Where, compiledWhere) {
+			matched = append(matched, item)
 		}
 	}
 
@@ -564,6 +731,9 @@ func evalRecordQuery(
 			break
 		}
 		proj := projectRecord(item.obj, query, maxFieldChars)
+		if item.row.SnapshotRef == "" && item.row.Provenance == "unmatched" {
+			proj["_provenance"] = "unmatched"
+		}
 		rowBytes, _ := json.Marshal(proj)
 		// Reserve 20 bytes for optional "_snapshot_idx":N field + JSON comma.
 		if bytesUsed+len(rowBytes)+20 > maxBytes && len(page.Records) > 0 {

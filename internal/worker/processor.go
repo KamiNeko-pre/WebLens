@@ -8,13 +8,16 @@ import (
 	"sync"
 	"time"
 
+	"gorelay/internal/contract"
 	"gorelay/internal/fetchgov"
+	"gorelay/internal/logger"
 	"gorelay/internal/pipeline"
 	"gorelay/internal/programrunner"
 	"gorelay/internal/repository"
 	taskmodel "gorelay/internal/task"
 
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
 )
 
 var activeCancels sync.Map // map[uint64]context.CancelFunc
@@ -76,6 +79,9 @@ func (processor *Processor) process(ctx context.Context, message redis.XMessage,
 	stopLoad()
 	if err != nil {
 		return err
+	}
+	if crawlTask.TraceID != "" {
+		ctx = contract.WithTraceID(ctx, crawlTask.TraceID)
 	}
 	if crawlTask.Status.IsTerminal() {
 		if err := processor.ack(ctx, message.ID); err != nil {
@@ -159,6 +165,14 @@ func (processor *Processor) process(ctx context.Context, message redis.XMessage,
 		processor.recordEvent(ctx, crawlTask.ID, taskmodel.EventStageMySQLCommitted, taskmodel.EventLevelInfo, "mysql_committed", "失败状态与错误信息已提交")
 	}
 	processor.recordEvent(ctx, crawlTask.ID, taskmodel.EventStageAcked, taskmodel.EventLevelInfo, "acked", "Redis 消息已确认")
+	if logger.Log != nil && crawlTask.TraceID != "" {
+		logger.Log.Debug("worker task finished",
+			zap.String("trace_id", crawlTask.TraceID),
+			zap.Uint64("task_id", crawlTask.ID),
+			zap.String("source_id", crawlTask.SourceID),
+			zap.String("status", string(status)),
+		)
+	}
 	return nil
 }
 
@@ -207,6 +221,7 @@ func (processor *Processor) runExecution(ctx context.Context, task taskmodel.Cra
 func (processor *Processor) recordEvent(ctx context.Context, taskID uint64, stage, level, code, message string) {
 	repository.RecordTaskEventBestEffort(ctx, taskmodel.TaskEvent{
 		TaskID:  taskID,
+		TraceID: contract.TraceIDFromContext(ctx),
 		Stage:   stage,
 		Level:   level,
 		Code:    code,

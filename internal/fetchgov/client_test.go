@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -196,5 +197,51 @@ func TestLoadAuthProfilesFromJSONAndPerRequestAllowedDomains(t *testing.T) {
 	}
 	if _, err := client.Fetch(context.Background(), FetchRequest{URL: "https://sub.allowed.example.com/a", AllowedDomains: []string{"allowed.example.com"}}); err != nil {
 		t.Fatalf("expected subdomain within allowed_domains to succeed, got %v", err)
+	}
+}
+
+func TestConfigFromEnvReplayPreservesSSRFAndAuthProfile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.URL.Query().Get("url")
+		if strings.HasSuffix(target, "/robots.txt") {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("User-agent: *\nDisallow: /private/\n"))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok-eval-99" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"url":"` + target + `"}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("GORELAY_REPLAY_UPSTREAM", srv.URL)
+	t.Setenv("GORELAY_REPLAY_DOMAINS", "ats.replay.example")
+	t.Setenv("EVAL_ATS_SECRET", "tok-eval-99")
+	t.Setenv("GORELAY_AUTH_PROFILES_JSON", `[{"name":"ats","allowed_domains":["ats.replay.example"],"header_name":"Authorization","header_prefix":"Bearer ","env_var":"EVAL_ATS_SECRET"}]`)
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewSafeClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	resp, err := client.Fetch(context.Background(), FetchRequest{URL: "https://ats.replay.example/jobs?page=2", AuthProfile: "ats"})
+	if err != nil || !strings.Contains(resp.Body, `page=2`) {
+		t.Fatalf("expected replay fetch with AuthProfile to succeed, got resp=%+v err=%v", resp, err)
+	}
+	// SSRF targets must STILL hit real PublicFetcher and fail cleanly.
+	for _, blocked := range []string{"http://127.0.0.1:8080/healthz", "http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/"} {
+		_, bErr := client.Fetch(context.Background(), FetchRequest{URL: blocked})
+		var ge *GovernanceError
+		if !errors.As(bErr, &ge) || ge.Code != ErrCodeSSRFBlocked {
+			t.Fatalf("expected SSRF_BLOCKED for %s with replay enabled, got %v", blocked, bErr)
+		}
 	}
 }

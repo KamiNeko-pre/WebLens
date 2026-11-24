@@ -26,7 +26,10 @@ func TestGeneratedTaskKeepsItsPersistedExecutionDeadline(t *testing.T) {
 	}
 	previous := repository.DB
 	repository.DB = db
-	defer func() { repository.DB = previous }()
+	t.Cleanup(func() {
+		repository.FlushTaskEvents()
+		repository.DB = previous
+	})
 	client := redis.NewClient(&redis.Options{Addr: addr})
 	defer client.Close()
 	stream := fmt.Sprintf("task-deadline-%d", time.Now().UnixNano())

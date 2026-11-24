@@ -34,10 +34,13 @@ func TestRedisClosureIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	sqlDB, _ := db.DB()
-	defer sqlDB.Close()
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	previous := repository.DB
 	repository.DB = db
-	defer func() { repository.DB = previous }()
+	t.Cleanup(func() {
+		repository.FlushTaskEvents()
+		repository.DB = previous
+	})
 	if err := db.AutoMigrate(&taskmodel.CrawlTask{}, &closureTestResult{}, &taskmodel.TaskEvent{}); err != nil {
 		t.Fatal(err)
 	}
