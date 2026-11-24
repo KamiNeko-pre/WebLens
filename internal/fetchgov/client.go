@@ -108,6 +108,14 @@ func ConfigFromEnv() (Config, error) {
 		cfg.Renderer = renderer
 	}
 	if up := strings.TrimRight(strings.TrimSpace(os.Getenv("GORELAY_REPLAY_UPSTREAM")), "/"); up != "" {
+		allow := strings.TrimSpace(os.Getenv("GORELAY_ALLOW_REPLAY"))
+		if !strings.EqualFold(allow, "true") && allow != "1" {
+			return cfg, fmt.Errorf("GORELAY_REPLAY_UPSTREAM requires explicit GORELAY_ALLOW_REPLAY=1")
+		}
+		parsedUp, pErr := url.Parse(up)
+		if pErr != nil || !isLoopbackReplayHost(parsedUp.Hostname()) {
+			return cfg, fmt.Errorf("GORELAY_REPLAY_UPSTREAM must target loopback or host.docker.internal, got %q", up)
+		}
 		if rawDomains := strings.TrimSpace(os.Getenv("GORELAY_REPLAY_DOMAINS")); rawDomains != "" {
 			cfg.ReplayUpstream = up
 			for _, d := range strings.Split(rawDomains, ",") {
@@ -467,6 +475,11 @@ func cloneStringMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+func isLoopbackReplayHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "host.docker.internal"
 }
 
 type domainReplayRequester struct {

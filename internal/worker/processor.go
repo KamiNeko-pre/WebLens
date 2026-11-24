@@ -95,9 +95,13 @@ func (processor *Processor) process(ctx context.Context, message redis.XMessage,
 	// and is renewed periodically while active).
 	executionDeadline := time.Now().Add(processor.config.ExecutionTimeout + 5*time.Second)
 	leaseDuration := processor.config.ExecutionTimeout + 15*time.Second
-	if crawlTask.SourceID != "" && crawlTask.ExecutionDeadline != nil {
-		executionDeadline = *crawlTask.ExecutionDeadline
-		leaseDuration = processor.config.ClaimMinIdle
+	if crawlTask.SourceID != "" {
+		if crawlTask.ExecutionDeadline != nil {
+			executionDeadline = *crawlTask.ExecutionDeadline
+			leaseDuration = processor.config.ClaimMinIdle
+		} else if processor.config.ClaimMinIdle >= 2*time.Second && processor.config.ClaimMinIdle < leaseDuration {
+			leaseDuration = processor.config.ClaimMinIdle
+		}
 	}
 	claimCtx, stopClaim := context.WithTimeout(ctx, 5*time.Second)
 	token, err := repository.ClaimCrawlTask(claimCtx, crawlTask, leaseDuration, reclaim)

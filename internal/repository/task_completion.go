@@ -41,11 +41,12 @@ func CompleteCrawlTask(
 
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		updates := map[string]any{
-			"status":       to,
-			"failure_code": failureCode,
-			"last_error":   lastError,
-			"finished_at":  finishedAt,
-			"lease_until":  nil,
+			"status":             to,
+			"failure_code":       failureCode,
+			"last_error":         lastError,
+			"finished_at":        finishedAt,
+			"lease_until":        nil,
+			"inflight_dedup_key": nil,
 		}
 
 		result := tx.Model(&taskmodel.CrawlTask{}).Where("id=? AND status = ? AND run_token = ?", taskID, taskmodel.StatusRunning, runToken).Updates(updates)

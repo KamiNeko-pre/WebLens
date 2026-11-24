@@ -106,10 +106,20 @@ func NewStore(db *gorm.DB, snapshotDir string) *Store {
 	if strings.TrimSpace(snapshotDir) == "" {
 		snapshotDir = filepath.Join("data", "snapshots")
 	}
+	maxBlobs := 0
+	if raw := strings.TrimSpace(os.Getenv("GORELAY_MAX_EVIDENCE_BLOBS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > 50000 {
+				n = 50000
+			}
+			maxBlobs = n
+		}
+	}
 	return &Store{
-		DB:          db,
-		SnapshotDir: snapshotDir,
-		snapSem:     make(chan struct{}, 16),
+		DB:               db,
+		SnapshotDir:      snapshotDir,
+		MaxEvidenceBlobs: maxBlobs,
+		snapSem:          make(chan struct{}, 16),
 	}
 }
 

@@ -26,7 +26,7 @@ func NewHandlerWithOptions(backend Backend, publicBaseURL string, tracer *TraceS
 	if opts.DisableQueryPushdown {
 		eff = &ablationBackend{inner: backend}
 	}
-	base := NewHandlerWithTracer(eff, publicBaseURL, tracer)
+	base := newHandlerWithTracerOptions(eff, publicBaseURL, tracer, opts)
 	if !opts.DisableCatalogHints {
 		return base
 	}
@@ -53,28 +53,26 @@ func (a *ablationBackend) SearchEvidence(ctx context.Context, in SearchEvidenceI
 }
 
 func (a *ablationBackend) DeployAndRun(ctx context.Context, in DeployAndRunInput) (ExecutionOutput, error) {
-	hadQuery := in.Query != nil || len(in.Queries) > 0
 	in.Query = nil
 	in.Queries = nil
 	out, err := a.inner.DeployAndRun(ctx, in)
-	if err != nil || !hadQuery || !out.Terminal || (out.Status != "succeeded" && out.HitType != "cache_hit") {
+	if err != nil || !out.Terminal || (out.Status != "succeeded" && out.HitType != "cache_hit") {
 		return out, err
 	}
-	if rawOut, rawErr := a.inner.GetJobData(ctx, JobDataInput{SourceID: out.SourceID, JobID: out.JobID}); rawErr == nil && rawOut.Data != nil {
+	if rawOut, rawErr := a.inner.GetJobData(ctx, JobDataInput{SourceID: out.SourceID, JobID: out.JobID, RawPage: true}); rawErr == nil && rawOut.Data != nil {
 		out.Data = rawOut.Data
 	}
 	return out, nil
 }
 
 func (a *ablationBackend) RunConnector(ctx context.Context, in RunConnectorInput) (ExecutionOutput, error) {
-	hadQuery := in.Query != nil || len(in.Queries) > 0
 	in.Query = nil
 	in.Queries = nil
 	out, err := a.inner.RunConnector(ctx, in)
-	if err != nil || !hadQuery || !out.Terminal || (out.Status != "succeeded" && out.HitType != "cache_hit") {
+	if err != nil || !out.Terminal || (out.Status != "succeeded" && out.HitType != "cache_hit") {
 		return out, err
 	}
-	if rawOut, rawErr := a.inner.GetJobData(ctx, JobDataInput{SourceID: out.SourceID, JobID: out.JobID}); rawErr == nil && rawOut.Data != nil {
+	if rawOut, rawErr := a.inner.GetJobData(ctx, JobDataInput{SourceID: out.SourceID, JobID: out.JobID, RawPage: true}); rawErr == nil && rawOut.Data != nil {
 		out.Data = rawOut.Data
 	}
 	return out, nil
@@ -83,5 +81,6 @@ func (a *ablationBackend) RunConnector(ctx context.Context, in RunConnectorInput
 func (a *ablationBackend) GetJobData(ctx context.Context, in JobDataInput) (ExecutionOutput, error) {
 	in.Query = nil
 	in.Queries = nil
+	in.RawPage = true
 	return a.inner.GetJobData(ctx, in)
 }

@@ -1,0 +1,99 @@
+{
+  "suite_name": "GoRelay v2 Fair Multi-Board Native MCP Self-Ablation (10 Tasks / 12 Sub-Checks)",
+  "design_notes": [
+    "Controlled single-variable comparison: /mcp (Full: dynamic catalog hints + server-side multi-view query pushdown) vs /mcp-ablation (No catalog hints + no query pushdown, honest paginated mode='page' + next_cursor up to 16 KiB/page, query/queries stripped from JSON Schemas and descriptions).",
+    "Includes 4 distinct authentic large-body vertical datasets (etcd 666 KB, Ashby 536 KB, Palantir Lever 259 KB, Cloudflare Greenhouse 216 KB = 1.68 MB) plus Nowcoder SSR HTML (198 KB), HN parameterized discovery + historical CSV isolation, legal 0-row discovery, 2-page remote lua-runner -child sandbox, AuthProfile domain scoping, SSRF blocking, and fake-200 drift rollback.",
+    "Both endpoints share ONE countable /_replay origin with remote lua-runner -serve/-child; isolated read-only subagents (EnableWriteTools=false) audited for 0 workspace file reads."
+  ],
+  "sessions": {
+    "session_1_cold": {
+      "tasks": [
+        {
+          "id": "T1",
+          "name": "Nowcoder SSR window.__INITIAL_STATE__ extraction",
+          "source_id": "nowcoder_intern",
+          "url": "https://www.nowcoder.com/jobs/intern/center",
+          "required_facts": ["15", "415708", "389598", "200", "500", "400"]
+        },
+        {
+          "id": "T2ab",
+          "name": "Parameterized discovery isolation (q=golang vs q=ai)",
+          "source_id": "hn_jobs_disc",
+          "url": "https://hn.algolia.com/api/v1/search?query={q}&tags=story",
+          "required_facts": ["34179426", "806", "420", "/api/v1/jobs/"]
+        },
+        {
+          "id": "T3",
+          "name": "Legal 0-row discovery + 0-refetch cache hit",
+          "source_id": "hn_jobs_disc",
+          "required_facts": ["RustQuantumNoMatch999", "cache_hit"]
+        },
+        {
+          "id": "T4",
+          "name": "2-page remote lua-runner -child + per-page SHA-256 provenance",
+          "source_id": "lua_openings",
+          "url": "https://jobs.lua.replay.example/openings",
+          "required_facts": ["lua-p1-1", "lua-p2-2", "30", "35", "38", "32"]
+        },
+        {
+          "id": "T5a",
+          "name": "Large Vertical Board #1: Ashby (536 KB full descriptionPlain)",
+          "source_id": "ashby_jobs",
+          "url": "https://api.ashbyhq.com/posting-api/job-board/ashby",
+          "required_facts": [
+            "Engineering Manager - Canada",
+            "Staff Design Engineer - Canada",
+            "Senior Product Engineer - Canada",
+            "Customer Success",
+            "Engineering"
+          ]
+        },
+        {
+          "id": "T7_T8a",
+          "name": "AuthProfile domain scoping + SSRF metadata block",
+          "required_facts": ["ENT-901", "ENT-902", "AUTH_REQUIRED", "SSRF_BLOCKED"]
+        }
+      ]
+    },
+    "session_2_warm": {
+      "tasks": [
+        {
+          "id": "T5b",
+          "name": "Warm cross-session reuse: etcd_releases (666 KB, 40 releases, 0 HTTP)",
+          "source_id": "etcd_releases",
+          "required_facts": ["cache_hit", "v3.7.4", "CHANGELOG-3.7.md", "v3.6", "v3.5"]
+        },
+        {
+          "id": "T6a",
+          "name": "Warm cross-session reuse: ashby_jobs (536 KB, 0 HTTP)",
+          "source_id": "ashby_jobs",
+          "required_facts": [
+            "Mid Market Account Executive - EMEA (French Speaking)",
+            "Enterprise Account Executive - DACH",
+            "France",
+            "Germany"
+          ]
+        },
+        {
+          "id": "T6b",
+          "name": "Large Vertical Board #2: Palantir Lever (259 KB full descriptionPlain)",
+          "source_id": "lever_palantir",
+          "url": "https://api.lever.co/v0/postings/palantir?mode=json",
+          "required_facts": ["0ccbe620-a3ef-41d1-a5c4-68e56b3c91d0", "American Tech Fellowship", "North America", "Dev", "hybrid"]
+        },
+        {
+          "id": "T6c",
+          "name": "Large Vertical Board #3: Cloudflare Greenhouse (216 KB full content) + Cross-Source BM25",
+          "source_id": "greenhouse_cf",
+          "url": "https://boards-api.greenhouse.io/v1/boards/cloudflare/jobs",
+          "required_facts": ["Account Executive, FedCiv", "7695702", "2026-11-24T00:05:55-05:00", "34179426", "CHANGELOG-3.7.md"]
+        },
+        {
+          "id": "T2c_T8b",
+          "name": "Parameterized update + historical job CSV preservation + fake-200 drift rollback",
+          "required_facts": ["999", "806", "dr-1", "drift"]
+        }
+      ]
+    }
+  }
+}

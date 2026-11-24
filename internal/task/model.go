@@ -13,6 +13,7 @@ type CrawlTask struct {
 	ConnectorVersion  int        `json:"connector_version,omitempty"`
 	Executor          string     `json:"executor,omitempty" gorm:"size:32"`
 	ActiveDedupKey    string     `json:"active_dedup_key,omitempty" gorm:"size:128;index"`
+	InflightDedupKey  *string    `json:"-" gorm:"size:128;uniqueIndex:idx_crawl_task_inflight_dedup"`
 	ParamsJSON        string     `json:"params_json,omitempty" gorm:"type:longtext"`
 	CheckpointJSON    string     `json:"checkpoint_json,omitempty" gorm:"type:longtext"`
 	HitType           string     `json:"hit_type,omitempty" gorm:"size:32"`

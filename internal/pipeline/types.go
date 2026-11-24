@@ -47,16 +47,16 @@ func (SourceRecord) TableName() string { return "source_records" }
 
 // SnapshotBlob stores content-addressed metadata + gzip file reference for raw source bodies.
 type SnapshotBlob struct {
-	SnapshotRef  string    `json:"snapshot_ref" gorm:"primaryKey;size:64"`
-	SourceID     string    `json:"source_id" gorm:"size:64;index;index:idx_snapshot_source_fetched,priority:1"`
-	JobID        uint64    `json:"job_id" gorm:"index"`
+	SnapshotRef  string    `json:"snapshot_ref" gorm:"primaryKey;size:64;index:idx_snapshot_source_cover,priority:4"`
+	SourceID     string    `json:"source_id" gorm:"size:64;index;index:idx_snapshot_source_fetched,priority:1;index:idx_snapshot_source_cover,priority:1"`
+	JobID        uint64    `json:"job_id" gorm:"index;index:idx_snapshot_source_cover,priority:3"`
 	SourceURL    string    `json:"source_url" gorm:"type:text"`
 	Title        string    `json:"title,omitempty" gorm:"size:256"`
 	ContentType  string    `json:"content_type,omitempty" gorm:"size:128"`
 	GzipPath     string    `json:"gzip_path,omitempty" gorm:"size:255"`
 	PlainExcerpt string    `json:"-" gorm:"type:mediumtext"`
 	ByteSize     int64     `json:"byte_size"`
-	FetchedAt    time.Time `json:"fetched_at" gorm:"index;index:idx_snapshot_source_fetched,priority:2"`
+	FetchedAt    time.Time `json:"fetched_at" gorm:"index;index:idx_snapshot_source_fetched,priority:2;index:idx_snapshot_source_cover,priority:2"`
 	CreatedAt    time.Time `json:"created_at"`
 }
 

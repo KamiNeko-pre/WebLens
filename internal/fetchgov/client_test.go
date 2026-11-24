@@ -218,6 +218,7 @@ func TestConfigFromEnvReplayPreservesSSRFAndAuthProfile(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	t.Setenv("GORELAY_ALLOW_REPLAY", "1")
 	t.Setenv("GORELAY_REPLAY_UPSTREAM", srv.URL)
 	t.Setenv("GORELAY_REPLAY_DOMAINS", "ats.replay.example")
 	t.Setenv("EVAL_ATS_SECRET", "tok-eval-99")
@@ -243,5 +244,18 @@ func TestConfigFromEnvReplayPreservesSSRFAndAuthProfile(t *testing.T) {
 		if !errors.As(bErr, &ge) || ge.Code != ErrCodeSSRFBlocked {
 			t.Fatalf("expected SSRF_BLOCKED for %s with replay enabled, got %v", blocked, bErr)
 		}
+	}
+}
+
+func TestConfigFromEnvRejectsUnsafeReplayUpstream(t *testing.T) {
+	t.Setenv("GORELAY_REPLAY_UPSTREAM", "http://127.0.0.1:18088")
+	t.Setenv("GORELAY_REPLAY_DOMAINS", "ats.replay.example")
+	if _, err := ConfigFromEnv(); err == nil {
+		t.Fatal("expected error when GORELAY_ALLOW_REPLAY is unset")
+	}
+	t.Setenv("GORELAY_ALLOW_REPLAY", "1")
+	t.Setenv("GORELAY_REPLAY_UPSTREAM", "https://attacker.example.org")
+	if _, err := ConfigFromEnv(); err == nil {
+		t.Fatal("expected error when GORELAY_REPLAY_UPSTREAM targets non-loopback host")
 	}
 }

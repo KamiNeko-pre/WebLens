@@ -220,7 +220,26 @@ func BenchmarkBM25_CachedInverted5000Docs(b *testing.B) {
 		q := queries[i%len(queries)].Query
 		page := rankCachedEvidence(entry, q, "", 5, "")
 		if page.Total == 0 {
-			b.Fatal("expected cached BM25 hits across 5000 docs")
+			b.Fatalf("expected cached BM25 hits across 5000 docs for query %q", q)
+		}
+	}
+}
+
+func TestBM25_5000InvertedMatchesLinearExactRank(t *testing.T) {
+	blobs, entry, queries := buildRealistic5000BM25Data()
+	for _, q := range queries {
+		got := rankCachedEvidence(entry, q.Query, "", 5, "")
+		want := RankEvidenceBlobs(blobs, q.Query, "", 5, "")
+		if got.Total == 0 || len(got.Entries) == 0 {
+			t.Fatalf("query %q returned 0 hits", q.Query)
+		}
+		if len(got.Entries) != len(want.Entries) {
+			t.Fatalf("query %q len mismatch: got=%d want=%d", q.Query, len(got.Entries), len(want.Entries))
+		}
+		for i := range got.Entries {
+			if got.Entries[i].SnapshotRef != want.Entries[i].SnapshotRef {
+				t.Fatalf("query %q rank[%d] mismatch: got=%s want=%s", q.Query, i, got.Entries[i].SnapshotRef, want.Entries[i].SnapshotRef)
+			}
 		}
 	}
 }

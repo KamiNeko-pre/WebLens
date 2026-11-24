@@ -374,10 +374,15 @@ func buildEvalServer(db *gorm.DB, snapDir string, cfg EvalHarnessConfig) (*EvalS
 	mux.Handle("/api/v1/", apiEngine)
 	mux.HandleFunc("/_replay", bank.serveHTTP)
 	mux.HandleFunc("POST /_eval/mode", func(w http.ResponseWriter, r *http.Request) {
+		extra := map[string]any{}
 		if r.URL.Query().Get("reset_db") == "1" {
-			if err := resetEvalDB(r.Context(), db, svc, snapDir, r.URL.Query().Get("seed_etcd") == "1"); err != nil {
+			seedInfo, err := resetEvalDB(r.Context(), db, svc, snapDir, r.URL.Query().Get("seed_etcd") == "1", r.URL.Query().Get("seed_s2") == "1")
+			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
+			}
+			for k, v := range seedInfo {
+				extra[k] = v
 			}
 			tracerFull.Reset()
 			tracerAbl.Reset()
@@ -392,7 +397,11 @@ func buildEvalServer(db *gorm.DB, snapDir string, cfg EvalHarnessConfig) (*EvalS
 		if ov := r.URL.Query().Get("overlap_updated"); ov != "" {
 			counters.setOverlapUpdated(ov == "1" || ov == "true")
 		}
-		writeJSON(w, http.StatusOK, counters.snapshot())
+		snap := counters.snapshot()
+		for k, v := range extra {
+			snap[k] = v
+		}
+		writeJSON(w, http.StatusOK, snap)
 	})
 	mux.HandleFunc("GET /_eval/stats", func(w http.ResponseWriter, _ *http.Request) {
 		snap := counters.snapshot()
@@ -425,22 +434,23 @@ func resetTracerInPlace(old *mcpserver.TraceStore) *mcpserver.TraceStore {
 	return old
 }
 
-func resetEvalDB(ctx context.Context, db *gorm.DB, svc *connector.Service, snapDir string, seedEtcd bool) error {
+func resetEvalDB(ctx context.Context, db *gorm.DB, svc *connector.Service, snapDir string, seedEtcd, seedS2 bool) (map[string]any, error) {
+	info := map[string]any{}
 	for _, tbl := range []string{
 		"job_record_hits", "source_records", "snapshot_blobs",
 		"execution_metrics", "drift_events", "connector_versions",
 		"connectors", "task_events", "task_outboxes", "crawl_tasks",
 	} {
 		if err := db.WithContext(ctx).Exec("DELETE FROM " + tbl).Error; err != nil {
-			return err
+			return nil, err
 		}
 	}
 	_ = os.RemoveAll(snapDir)
 	_ = os.MkdirAll(snapDir, 0755)
-	if !seedEtcd {
-		return nil
+	if !seedEtcd && !seedS2 {
+		return info, nil
 	}
-	_, err := svc.DeployAndRun(ctx, connector.DeployAndRunInput{
+	if _, err := svc.DeployAndRun(ctx, connector.DeployAndRunInput{
 		SourceID:     "etcd_releases",
 		Kind:         connector.KindData,
 		Executor:     connector.ExecutorHTTPAPI,
@@ -449,8 +459,62 @@ func resetEvalDB(ctx context.Context, db *gorm.DB, svc *connector.Service, snapD
 		SpecOrCode:   `{"url_template":"https://api.github.com/repos/etcd-io/etcd/releases?per_page=10","items_path":"","field_mapping":{"tag_name":"/tag_name","published_at":"/published_at","prerelease":"/prerelease","body":"/body"},"pagination":"page","page_param":"page","max_pages":4}`,
 		OutputSchema: json.RawMessage(`{"entity_keys":["tag_name"],"min_rows":40,"fields":[{"name":"tag_name","type":"string","required":true},{"name":"published_at","type":"string","required":true},{"name":"prerelease","type":"boolean"},{"name":"body","type":"source_text"}]}`),
 		WaitMS:       15000,
+	}, ""); err != nil {
+		return nil, err
+	}
+	if !seedS2 {
+		return info, nil
+	}
+	// Seed identical Session 2 warm baseline across Full & Ablation:
+	// ashby_jobs (536 KB), hn_jobs_disc (q=golang -> job_go, q=ai), drift_jobs (v1 healthy).
+	if _, err := svc.DeployAndRun(ctx, connector.DeployAndRunInput{
+		SourceID:     "ashby_jobs",
+		Kind:         connector.KindData,
+		Executor:     connector.ExecutorHTTPAPI,
+		Description:  "Ashby public job board with full job descriptions",
+		TargetURL:    "https://api.ashbyhq.com/posting-api/job-board/ashby",
+		SpecOrCode:   `{"url_template":"https://api.ashbyhq.com/posting-api/job-board/ashby","items_path":"/jobs","field_mapping":{"id":"/id","title":"/title","department":"/department","location":"/location","isRemote":"/isRemote","jobUrl":"/jobUrl","descriptionPlain":"/descriptionPlain"},"pagination":"none"}`,
+		OutputSchema: json.RawMessage(`{"entity_keys":["id"],"min_rows":1,"fields":[{"name":"id","type":"string","required":true},{"name":"title","type":"string","required":true},{"name":"department","type":"string"},{"name":"location","type":"string"},{"name":"isRemote","type":"boolean"},{"name":"jobUrl","type":"string"},{"name":"descriptionPlain","type":"source_text"}]}`),
+		WaitMS:       15000,
+	}, ""); err != nil {
+		return nil, err
+	}
+	goRes, err := svc.DeployAndRun(ctx, connector.DeployAndRunInput{
+		SourceID:     "hn_jobs_disc",
+		Kind:         connector.KindDiscovery,
+		Executor:     connector.ExecutorHTTPAPI,
+		Description:  "HN Algolia parameterized discovery search",
+		TargetURL:    "https://hn.algolia.com/api/v1/search?query={q}&tags=story",
+		InputSchema:  json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`),
+		SpecOrCode:   `{"url_template":"https://hn.algolia.com/api/v1/search?query={q}&tags=story","items_path":"/hits","field_mapping":{"objectID":"/objectID","title":"/title","points":"/points","url":"/url"},"pagination":"none"}`,
+		OutputSchema: json.RawMessage(`{"entity_keys":["objectID"],"min_rows":0,"fields":[{"name":"objectID","type":"string","required":true},{"name":"title","type":"string","required":true},{"name":"points","type":"number"},{"name":"url","type":"string"}]}`),
+		Params:       map[string]any{"q": "golang"},
+		WaitMS:       15000,
 	}, "")
-	return err
+	if err != nil {
+		return nil, err
+	}
+	info["job_go"] = goRes.JobID
+	if _, err := svc.RunConnector(ctx, connector.RunConnectorInput{
+		SourceID: "hn_jobs_disc",
+		Params:   map[string]any{"q": "ai"},
+		WaitMS:   15000,
+	}, ""); err != nil {
+		return nil, err
+	}
+	if _, err := svc.DeployAndRun(ctx, connector.DeployAndRunInput{
+		SourceID:     "drift_jobs",
+		Kind:         connector.KindData,
+		Executor:     connector.ExecutorHTTPAPI,
+		Description:  "Drift protection target jobs API",
+		TargetURL:    "https://drift.replay.example/jobs",
+		SpecOrCode:   `{"url_template":"https://drift.replay.example/jobs","items_path":"","pagination":"none"}`,
+		OutputSchema: json.RawMessage(`{"entity_keys":["id"],"min_rows":3,"fields":[{"name":"id","type":"string","required":true},{"name":"title","type":"string","required":true},{"name":"salary_k","type":"number"}]}`),
+		WaitMS:       15000,
+	}, ""); err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 func startManagedLuaRunner(ctx context.Context, replayUpstream string) (string, func(), error) {
@@ -481,6 +545,7 @@ func startManagedLuaRunner(ctx context.Context, replayUpstream string) (string, 
 	cmd.Env = append(os.Environ(),
 		"GORELAY_RUNNER_TOKEN="+evalRunnerToken,
 		"GORELAY_RESPECT_ROBOTS=true",
+		"GORELAY_ALLOW_REPLAY=1",
 		"GORELAY_REPLAY_UPSTREAM="+replayUpstream,
 		"GORELAY_REPLAY_DOMAINS="+strings.Join(evalReplayDomains, ","),
 		"EVAL_ATS_SECRET="+evalATSSecret,

@@ -180,7 +180,7 @@ return true, {items = all}
 		}
 	}
 
-	// 5. Verify /mcp-ablation disables catalog hints & query pushdown.
+	// 5. Verify /mcp-ablation disables catalog hints & query pushdown while still returning REAL paginated rows (mode="page" + next_cursor).
 	ablClient := mcp.NewClient(&mcp.Implementation{Name: "eval-ablation-probe", Version: "2.0.0"}, nil)
 	ablSess, err := ablClient.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: baseURL + "/mcp-ablation"}, nil)
 	if err != nil {
@@ -190,15 +190,65 @@ return true, {items = all}
 	if strings.Contains(ablSess.InitializeResult().Instructions, "lua_two_page_probe") {
 		t.Fatalf("expected /mcp-ablation to hide dynamic catalog hints, got %q", ablSess.InitializeResult().Instructions)
 	}
+	ablLuaRes, err := ablSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "gorelay_run_connector",
+		Arguments: map[string]any{"source_id": "lua_two_page_probe"},
+	})
+	if err != nil || ablLuaRes.IsError {
+		t.Fatalf("ablation run_connector on lua_two_page_probe failed: res=%+v err=%v", ablLuaRes, err)
+	}
+	rawAblLua, _ := json.Marshal(ablLuaRes.StructuredContent)
+	if !strings.Contains(string(rawAblLua), `"mode":"page"`) || !strings.Contains(string(rawAblLua), "lua-p2-2") {
+		t.Fatalf("expected /mcp-ablation to return real paginated rows (mode=page with all 4 rows), got %s", rawAblLua)
+	}
+	// Seed multi-page etcd_releases (>16 KiB) and verify /mcp-ablation paginates cleanly via next_cursor!
+	if _, err := resetEvalDB(ctx, db, es.Service, t.TempDir(), true, false); err != nil {
+		t.Fatalf("seed etcd_releases for ablation pagination test failed: %v", err)
+	}
+	ablEtcdP1, err := ablSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "gorelay_run_connector",
+		Arguments: map[string]any{"source_id": "etcd_releases"},
+	})
+	if err != nil || ablEtcdP1.IsError {
+		t.Fatalf("ablation run_connector on etcd_releases failed: res=%+v err=%v", ablEtcdP1, err)
+	}
+	rawEtcdP1, _ := json.Marshal(ablEtcdP1.StructuredContent)
+	var p1Parsed struct {
+		Data struct {
+			JobID uint64 `json:"job_id"`
+			Data  struct {
+				Mode       string           `json:"mode"`
+				NextCursor string           `json:"next_cursor"`
+				Records    []map[string]any `json:"records"`
+			} `json:"data"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rawEtcdP1, &p1Parsed); err != nil || p1Parsed.Data.Data.Mode != "page" || p1Parsed.Data.Data.NextCursor == "" || len(p1Parsed.Data.Data.Records) == 0 {
+		t.Fatalf("expected /mcp-ablation etcd_releases to return mode=page with next_cursor, got %s", rawEtcdP1)
+	}
+	ablEtcdP2, err := ablSess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "gorelay_get_job_data",
+		Arguments: map[string]any{
+			"source_id": "etcd_releases",
+			"cursor":    p1Parsed.Data.Data.NextCursor,
+		},
+	})
+	if err != nil || ablEtcdP2.IsError {
+		t.Fatalf("ablation get_job_data page 2 failed: res=%+v err=%v", ablEtcdP2, err)
+	}
+	rawEtcdP2, _ := json.Marshal(ablEtcdP2.StructuredContent)
+	if !strings.Contains(string(rawEtcdP2), `"mode":"page"`) || string(rawEtcdP2) == string(rawEtcdP1) {
+		t.Fatalf("expected distinct page 2 records on /mcp-ablation cursor pagination, got %s", rawEtcdP2)
+	}
 
-	// 6. Verify live HTTP CSV export endpoint on /api/v1/sources/:id/export works cleanly.
-	csvResp, err := http.Get(baseURL + "/api/v1/sources/lua_two_page_probe/export?format=csv")
+	// Re-seed lua_two_page_probe or test etcd CSV export endpoint on /api/v1/sources/:id/export.
+	csvResp, err := http.Get(baseURL + "/api/v1/sources/etcd_releases/export?format=csv")
 	if err != nil || csvResp.StatusCode != 200 {
 		t.Fatalf("CSV export GET failed: status=%v err=%v", csvResp, err)
 	}
 	csvBody, _ := io.ReadAll(csvResp.Body)
 	csvResp.Body.Close()
-	if !strings.Contains(string(csvBody), "lua-p2-2") {
-		t.Fatalf("expected page 2 record lua-p2-2 in CSV export, got %s", string(csvBody))
+	if !strings.Contains(string(csvBody), "v3.7.4") {
+		t.Fatalf("expected release v3.7.4 in CSV export, got %s", string(csvBody[:min(len(csvBody), 400)]))
 	}
 }

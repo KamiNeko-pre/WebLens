@@ -52,15 +52,15 @@ func (s *ablationStubBackend) RunConnector(_ context.Context, in RunConnectorInp
 	}, nil
 }
 
-func (s *ablationStubBackend) GetJobData(context.Context, JobDataInput) (ExecutionOutput, error) {
-	s.gotRaw = true
+func (s *ablationStubBackend) GetJobData(_ context.Context, in JobDataInput) (ExecutionOutput, error) {
+	s.gotRaw = in.RawPage
 	return ExecutionOutput{
 		SourceID: "demo",
 		JobID:    42,
 		Status:   "succeeded",
 		Terminal: true,
 		Data: &pipeline.DeliveredPage{
-			Mode:     "raw_page",
+			Mode:     "page",
 			Returned: 2,
 			Records: []map[string]any{
 				{"id": "1", "body": "full raw row 1"},
@@ -109,12 +109,32 @@ func TestAblationHandlerDisablesCatalogAndQueryPushdown(t *testing.T) {
 	if strings.Contains(s2.InitializeResult().Instructions, "nowcoder_intern") {
 		t.Fatalf("expected catalog hints disabled in ablation handler, got %q", s2.InitializeResult().Instructions)
 	}
+	if strings.Contains(s2.InitializeResult().Instructions, "group_by/extract_urls") {
+		t.Fatalf("expected ablation instructions not to advertise disabled query pushdown, got %q", s2.InitializeResult().Instructions)
+	}
+	toolsRes, err := s2.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tl := range toolsRes.Tools {
+		if tl.Name == "gorelay_run_connector" || tl.Name == "gorelay_deploy_and_run" || tl.Name == "gorelay_get_job_data" {
+			if m, ok := tl.InputSchema.(map[string]any); ok {
+				if props, ok := m["properties"].(map[string]any); ok {
+					if _, hasQ := props["query"]; hasQ {
+						t.Fatalf("expected query stripped from ablation tool %s schema", tl.Name)
+					}
+					if _, hasQs := props["queries"]; hasQs {
+						t.Fatalf("expected queries stripped from ablation tool %s schema", tl.Name)
+					}
+				}
+			}
+		}
+	}
 
 	res, err := s2.CallTool(ctx, &mcp.CallToolParams{
 		Name: "gorelay_run_connector",
 		Arguments: map[string]any{
 			"source_id": "demo",
-			"query":     map[string]any{"fields": []string{"id"}, "limit": 1},
 		},
 	})
 	if err != nil || res.IsError {
@@ -124,6 +144,6 @@ func TestAblationHandlerDisablesCatalogAndQueryPushdown(t *testing.T) {
 		t.Fatalf("expected query pushdown stripped in ablation backend, got %+v", stub.lastRunQ)
 	}
 	if !stub.gotRaw {
-		t.Fatalf("expected ablation backend to fall back to raw page delivery")
+		t.Fatalf("expected ablation backend to pass RawPage=true for real paginated row delivery")
 	}
 }

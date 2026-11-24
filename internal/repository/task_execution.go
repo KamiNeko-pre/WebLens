@@ -78,6 +78,7 @@ func CancelCrawlTask(ctx context.Context, db *gorm.DB, id uint64) (taskmodel.Cra
 			updates["status"] = taskmodel.StatusCancelled
 			updates["finished_at"] = now
 			updates["lease_until"] = nil
+			updates["inflight_dedup_key"] = nil
 		}
 		if err := tx.Model(&taskmodel.CrawlTask{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 			return err

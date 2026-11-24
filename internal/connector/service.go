@@ -629,6 +629,9 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 			taskRow.Status = taskmodel.StatusSucceeded
 			taskRow.StartedAt = &now
 			taskRow.FinishedAt = &now
+		} else {
+			dk := dedupKey
+			taskRow.InflightDedupKey = &dk
 		}
 		if err := tx.Create(&taskRow).Error; err != nil {
 			return err
@@ -861,7 +864,7 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 	admitCtx, admitCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	var existing taskmodel.CrawlTask
 	if err := s.DB.WithContext(admitCtx).
-		Where("active_dedup_key = ? AND status IN ?", dedupKey, []taskmodel.Status{taskmodel.StatusPending, taskmodel.StatusQueued, taskmodel.StatusRunning}).
+		Where("inflight_dedup_key = ?", dedupKey).
 		Order("id DESC").First(&existing).Error; err == nil {
 		admitCancel()
 		flight.taskID = existing.ID
@@ -872,6 +875,7 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 		return res, waitErr
 	}
 
+	inflightKey := dedupKey
 	taskRow := taskmodel.CrawlTask{
 		RequestKey:       "conn:" + contract.RandomToken(),
 		TraceID:          contract.TraceIDFromContext(ctx),
@@ -880,11 +884,33 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 		ConnectorVersion: version,
 		Executor:         executor,
 		ActiveDedupKey:   dedupKey,
+		InflightDedupKey: &inflightKey,
 		ParamsJSON:       string(paramsRaw),
 		HitType:          hitType,
 		HitsTracked:      true,
 	}
 	if err := repository.CreateQueuedCrawlTaskWithOutboxOn(admitCtx, s.DB, &taskRow); err != nil {
+		if isDuplicateKeyErr(err) {
+			var winner taskmodel.CrawlTask
+			findErr := s.DB.WithContext(admitCtx).
+				Where("inflight_dedup_key = ?", dedupKey).
+				Order("id DESC").First(&winner).Error
+			if findErr != nil {
+				// Winner may have completed between unique-key conflict and fallback lookup.
+				findErr = s.DB.WithContext(admitCtx).
+					Where("active_dedup_key = ?", dedupKey).
+					Order("id DESC").First(&winner).Error
+			}
+			if findErr == nil && winner.ID > 0 {
+				admitCancel()
+				flight.taskID = winner.ID
+				flight.found = true
+				finishFlight()
+				res, waitErr := s.waitForTask(ctx, winner.ID, waitMS, baseURL, query, queries)
+				res.Deduplicated = true
+				return res, waitErr
+			}
+		}
 		admitCancel()
 		flight.err = err
 		finishFlight()
@@ -900,6 +926,19 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 		}
 	}
 	return s.waitForTask(ctx, taskRow.ID, waitMS, baseURL, query, queries)
+}
+
+func isDuplicateKeyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate entry") ||
+		strings.Contains(msg, "1062") ||
+		strings.Contains(msg, "unique constraint failed")
 }
 
 func (s *Service) waitForTask(ctx context.Context, taskID uint64, waitMS int, baseURL string, query *pipeline.RecordQuery, queries map[string]*pipeline.RecordQuery) (ExecutionResponse, error) {

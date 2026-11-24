@@ -278,6 +278,8 @@ func (b ConnectorBackend) GetJobData(ctx context.Context, in JobDataInput) (Exec
 				page, err = b.Service.Pipeline.DeliverRecordsMultiQuery(ctx, in.SourceID, 0, b.Service.Pipeline.QuerySafetyMaxBytes(), pipeline.DefaultMCPPageSize, RequestBaseURL(ctx), queries)
 			case query != nil:
 				page, err = b.Service.Pipeline.DeliverRecordsPageWithQuery(ctx, in.SourceID, 0, in.Cursor, b.Service.Pipeline.QuerySafetyMaxBytes(), pipeline.DefaultMCPPageSize, RequestBaseURL(ctx), query)
+			case in.RawPage:
+				page, err = b.Service.Pipeline.DeliverRecordsPage(ctx, in.SourceID, 0, in.Cursor, pipeline.DefaultMCPResponseMaxBytes, pipeline.DefaultMCPPageSize, RequestBaseURL(ctx))
 			default:
 				page, err = b.Service.Pipeline.DeliverReceipt(ctx, in.SourceID, 0, RequestBaseURL(ctx))
 			}
@@ -303,7 +305,7 @@ func (b ConnectorBackend) GetJobData(ctx context.Context, in JobDataInput) (Exec
 	if in.Cancel {
 		return b.Service.CancelJob(ctx, in.JobID)
 	}
-	return b.Service.BuildJobResponseWithDelivery(ctx, in.JobID, in.Cursor, RequestBaseURL(ctx), query, queries, false)
+	return b.Service.BuildJobResponseWithDelivery(ctx, in.JobID, in.Cursor, RequestBaseURL(ctx), query, queries, in.RawPage)
 }
 
 func (b ConnectorBackend) SearchEvidence(ctx context.Context, in SearchEvidenceInput) (SearchEvidenceOutput, error) {

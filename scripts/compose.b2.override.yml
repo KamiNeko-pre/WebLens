@@ -1,0 +1,33 @@
+# Local fault-injection override for scripts/verify_compose_fault.py (B2 6-container Compose test).
+# Enables loopback/host-gateway replay ONLY via explicit GORELAY_ALLOW_REPLAY=1 and uses a short
+# 4s heartbeat-renewed lease with 45s Lua execution timeout so a paused zombie worker wakes up
+# inside its execution deadline and triggers live server-side CAS fencing rejection.
+services:
+  app:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      GORELAY_ALLOW_REPLAY: "1"
+      GORELAY_REPLAY_UPSTREAM: http://host.docker.internal:18099
+      GORELAY_REPLAY_DOMAINS: jobs.b2.gorelay.test
+      GORELAY_RESPECT_ROBOTS: "false"
+  worker:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      GORELAY_ALLOW_REPLAY: "1"
+      GORELAY_REPLAY_UPSTREAM: http://host.docker.internal:18099
+      GORELAY_REPLAY_DOMAINS: jobs.b2.gorelay.test
+      GORELAY_RESPECT_ROBOTS: "false"
+      GORELAY_ENGINE_LUA_TIMEOUT: "45"
+      GORELAY_REDIS_CLAIM_MIN_IDLE_MS: "4000"
+      GORELAY_REDIS_CLAIM_INTERVAL_MS: "500"
+      GORELAY_ENGINE_WORKER_COUNT: "1"
+  lua-runner:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      GORELAY_ALLOW_REPLAY: "1"
+      GORELAY_REPLAY_UPSTREAM: http://host.docker.internal:18099
+      GORELAY_REPLAY_DOMAINS: jobs.b2.gorelay.test
+      GORELAY_RESPECT_ROBOTS: "false"

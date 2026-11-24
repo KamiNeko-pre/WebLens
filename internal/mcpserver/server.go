@@ -101,10 +101,14 @@ func attachSchemaEnums(s *jsonschema.Schema, parentProp string) {
 	}
 }
 
-func register[In, Out any](server *mcp.Server, name, description string, readOnly bool, handler func(context.Context, In) (Out, error)) {
+func register[In, Out any](server *mcp.Server, name, description string, readOnly bool, stripQueryFields bool, handler func(context.Context, In) (Out, error)) {
 	var inputSchema *jsonschema.Schema
 	if s, err := jsonschema.For[In](nil); err == nil {
 		attachSchemaEnums(s, "")
+		if stripQueryFields && s.Properties != nil {
+			delete(s.Properties, "query")
+			delete(s.Properties, "queries")
+		}
 		inputSchema = s
 	}
 	mcp.AddTool(server, &mcp.Tool{
@@ -134,6 +138,15 @@ Routing:
 Contracts:
 - data.total and view matched always return full counts regardless of limit; pure group_by/extract_urls views omit rows and run over full untruncated values (extract_urls also returns markdown url_labels).
 - target_url on gorelay_run_connector is isolated and read-only (never alters or degrades the stored connector; safe in parallel with cached reads).`
+
+const serverInstructionsNoPushdown = `GoRelay discovers, extracts, and caches structured data from vertical sites and search APIs. Call independent tools concurrently.
+
+Routing:
+- Call gorelay_list_sources to inspect stored connectors, input params, and output schemas before running or deploying.
+- Unknown vertical target or site search -> deploy or run a kind="discovery" connector with params to resolve candidate items/URLs first.
+- Known API or HTML target -> call gorelay_deploy_and_run directly (or gorelay_probe_source for unknown layouts and robots/SSRF checks).
+- Structured rows are returned paginated (mode="page", up to 16 KiB per page). When data.next_cursor is non-empty, call gorelay_get_job_data with job_id (or source_id) and cursor=next_cursor to read remaining rows.
+- Call gorelay_search_evidence ONLY if needed raw text is absent from structured fields.`
 
 func extractInputParamSpecs(schema any) []string {
 	m, ok := schema.(map[string]any)
@@ -212,9 +225,13 @@ func extractOutputFieldSpecs(schema any) []string {
 	return specs
 }
 
-func buildLiveInstructions(ctx context.Context, backend Backend) string {
-	if backend == nil || isCatalogHintsDisabled(ctx) {
-		return serverInstructions
+func buildLiveInstructionsWithOptions(ctx context.Context, backend Backend, opts HandlerOptions) string {
+	baseInstr := serverInstructions
+	if opts.DisableQueryPushdown {
+		baseInstr = serverInstructionsNoPushdown
+	}
+	if backend == nil || opts.DisableCatalogHints || isCatalogHintsDisabled(ctx) {
+		return baseInstr
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -223,16 +240,16 @@ func buildLiveInstructions(ctx context.Context, backend Backend) string {
 	defer cancel()
 	page, err := backend.ListSources(qctx, ListSourcesInput{PageSize: 20, FreshnessTTLSec: 3600})
 	if err != nil {
-		return serverInstructions
+		return baseInstr
 	}
 	var b strings.Builder
-	b.WriteString(serverInstructions)
+	b.WriteString(baseInstr)
 	if page.Total == 0 || len(page.Connectors) == 0 {
 		b.WriteString("\n\nActive connectors (0): none yet.")
 		return b.String()
 	}
 	fmt.Fprintf(&b, "\n\nActive connectors (%d of %d):", len(page.Connectors), page.Total)
-	const maxInstructionsBytes = 1480
+	const maxInstructionsBytes = 2048
 	for i, c := range page.Connectors {
 		kind := c.Kind
 		if kind == "" {
@@ -268,20 +285,33 @@ func NewServer(backend Backend) *mcp.Server {
 }
 
 func NewServerWithContext(ctx context.Context, backend Backend) *mcp.Server {
-	return newServerWithInstructions(backend, buildLiveInstructions(ctx, backend), nil, nil)
+	return newServerWithInstructions(backend, buildLiveInstructionsWithOptions(ctx, backend, HandlerOptions{}), nil, nil, HandlerOptions{})
 }
 
-func newServerWithInstructions(backend Backend, instructions string, schemaCache *mcp.SchemaCache, tracer *TraceStore) *mcp.Server {
+func newServerWithInstructions(backend Backend, instructions string, schemaCache *mcp.SchemaCache, tracer *TraceStore, opts HandlerOptions) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "gorelay", Version: "2.0.0"}, &mcp.ServerOptions{
 		Instructions: instructions,
 		SchemaCache:  schemaCache,
 	})
-	register(server, "gorelay_list_sources", "Lists stored connectors and cached row counts. Skip if Active connectors in server instructions already lists your target.", true, backend.ListSources)
-	register(server, "gorelay_probe_source", "Checks robots.txt/SSRF safety on a public URL, detects JSON APIs, and extracts sample DOM selectors.", true, backend.ProbeSource)
-	register(server, "gorelay_deploy_and_run", "Creates or updates a connector (pass api_spec object for JSON APIs, or Lua script in spec_or_code for HTML), validates before publishing, persists cleaned rows, and returns a receipt or query/queries view. Pass rollback_to to restore a prior version.", false, backend.DeployAndRun)
-	register(server, "gorelay_run_connector", "Queries a stored connector (defaults to instant 1h cache hit, 0 HTTP) with deduplicated data.snapshot_refs. Pass query or queries for server-side filtering/sorting/grouping/URL extraction, or target_url+force_refresh=true for an isolated read-only URL check.", false, backend.RunConnector)
-	register(server, "gorelay_get_job_data", "Polls or cancels an in-flight job by job_id, or queries cached rows by source_id.", false, backend.GetJobData)
-	register(server, "gorelay_search_evidence", "Searches archived raw response bodies by keyword within source_ids, or reads a compact excerpt by snapshot_ref. Do not call merely to retrieve snapshot_ref.", true, backend.SearchEvidence)
+	noPush := opts.DisableQueryPushdown
+	listDesc := "Lists stored connectors and cached row counts. Skip if Active connectors in server instructions already lists your target."
+	deployDesc := "Creates or updates a connector (pass api_spec object for JSON APIs, or Lua script in spec_or_code for HTML), validates before publishing, persists cleaned rows, and returns a receipt or query/queries view. Pass rollback_to to restore a prior version."
+	runDesc := "Queries a stored connector (defaults to instant 1h cache hit, 0 HTTP) with deduplicated data.snapshot_refs. Pass query or queries for server-side filtering/sorting/grouping/URL extraction, or target_url+force_refresh=true for an isolated read-only URL check."
+	jobDesc := "Polls or cancels an in-flight job by job_id, or queries cached rows by source_id."
+	if opts.DisableCatalogHints {
+		listDesc = "Lists stored connectors, params, schemas, and cached row counts."
+	}
+	if noPush {
+		deployDesc = "Creates or updates a connector (pass api_spec object for JSON APIs, or Lua script in spec_or_code for HTML), validates before publishing, persists cleaned rows, and returns paginated structured rows (mode='page'). Pass rollback_to to restore a prior version."
+		runDesc = "Runs a stored connector (defaults to instant 1h cache hit, 0 HTTP) and returns paginated structured rows (mode='page' with next_cursor when truncated), or target_url+force_refresh=true for an isolated read-only URL check."
+		jobDesc = "Polls or cancels an in-flight job by job_id, or paginates stored structured rows using job_id (or source_id) and cursor."
+	}
+	register(server, "gorelay_list_sources", listDesc, true, false, backend.ListSources)
+	register(server, "gorelay_probe_source", "Checks robots.txt/SSRF safety on a public URL, detects JSON APIs, and extracts sample DOM selectors.", true, false, backend.ProbeSource)
+	register(server, "gorelay_deploy_and_run", deployDesc, false, noPush, backend.DeployAndRun)
+	register(server, "gorelay_run_connector", runDesc, false, noPush, backend.RunConnector)
+	register(server, "gorelay_get_job_data", jobDesc, false, noPush, backend.GetJobData)
+	register(server, "gorelay_search_evidence", "Searches archived raw response bodies by keyword within source_ids, or reads a compact excerpt by snapshot_ref. Do not call merely to retrieve snapshot_ref.", true, false, backend.SearchEvidence)
 
 	server.AddResource(&mcp.Resource{
 		URI:         "gorelay://catalog",
@@ -424,12 +454,20 @@ func NewHandler(backend Backend, publicBaseURL string) http.Handler {
 }
 
 func NewHandlerWithTracer(backend Backend, publicBaseURL string, tracer *TraceStore) http.Handler {
+	return newHandlerWithTracerOptions(backend, publicBaseURL, tracer, HandlerOptions{})
+}
+
+func newHandlerWithTracerOptions(backend Backend, publicBaseURL string, tracer *TraceStore, opts HandlerOptions) http.Handler {
 	schemaCache := mcp.NewSchemaCache()
-	baseServer := newServerWithInstructions(backend, serverInstructions, schemaCache, tracer)
+	baseInstr := serverInstructions
+	if opts.DisableQueryPushdown {
+		baseInstr = serverInstructionsNoPushdown
+	}
+	baseServer := newServerWithInstructions(backend, baseInstr, schemaCache, tracer, opts)
 	transport := mcp.NewStreamableHTTPHandler(
 		func(r *http.Request) *mcp.Server {
 			if isInit, _ := r.Context().Value(requestIsInitKey{}).(bool); isInit {
-				return newServerWithInstructions(backend, buildLiveInstructions(r.Context(), backend), schemaCache, tracer)
+				return newServerWithInstructions(backend, buildLiveInstructionsWithOptions(r.Context(), backend, opts), schemaCache, tracer, opts)
 			}
 			return baseServer
 		},

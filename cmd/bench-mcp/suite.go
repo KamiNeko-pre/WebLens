@@ -1,12 +1,16 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -75,24 +79,45 @@ type ContextEngineeringReport struct {
 	BM25MinDocBytes             int          `json:"bm25_min_doc_bytes"`
 	BM25MaxDocBytes             int          `json:"bm25_max_doc_bytes"`
 	BM25AvgDocBytes             int          `json:"bm25_avg_doc_bytes"`
-	BM25RecallQueries           int          `json:"bm25_recall_queries"`
-	BM25Top5RecallPct           float64      `json:"bm25_top5_recall_pct"`
+	BM25EquivalenceQueries      int          `json:"bm25_equivalence_queries"`
+	BM25ExactRankMatchPct       float64      `json:"bm25_exact_rank_match_pct"`
+	BM25StampNonCoverExplainKey string       `json:"bm25_stamp_noncover_explain_key"`
+	BM25StampNonCoverExplainExt string       `json:"bm25_stamp_noncover_explain_extra"`
+	BM25StampNonCoverP95MS      float64      `json:"bm25_stamp_noncover_p95_ms"`
+	BM25StampCoverExplainKey    string       `json:"bm25_stamp_cover_explain_key"`
+	BM25StampCoverExplainExt    string       `json:"bm25_stamp_cover_explain_extra"`
+	BM25StampCoverP95MS         float64      `json:"bm25_stamp_cover_p95_ms"`
 	BM25ColdBuildMS             float64      `json:"bm25_cold_build_ms"`
 	BM25UncachedLatency         LatencyStats `json:"bm25_uncached_latency"`
 	BM25Latency                 LatencyStats `json:"bm25_latency"`
 }
 
+type TwoReplicaSingleflightReport struct {
+	Replicas              int     `json:"replicas"`
+	CallersPerReplica     int     `json:"callers_per_replica"`
+	ConcurrentCallers     int     `json:"concurrent_callers"`
+	SucceededCallers      int     `json:"succeeded_callers"`
+	Errors                int     `json:"errors"`
+	UpstreamHitsFired     int     `json:"upstream_hits_fired"`
+	DBTasksCreated        int64   `json:"db_tasks_created"`
+	DeduplicatedCallers   int     `json:"deduplicated_callers"`
+	BurstReductionPct     float64 `json:"burst_reduction_pct"`
+	WallMS                int64   `json:"wall_ms"`
+	PostCompleteRefreshOK bool    `json:"post_complete_refresh_ok"`
+}
+
 type SingleflightReport struct {
-	Replicas            int     `json:"replicas"`
-	DBMaxOpenConns      int     `json:"db_max_open_conns"`
-	ConcurrentCallers   int     `json:"concurrent_callers"`
-	SucceededCallers    int     `json:"succeeded_callers"`
-	Errors              int     `json:"errors"`
-	UpstreamHitsFired   int     `json:"upstream_hits_fired"`
-	DBTasksCreated      int64   `json:"db_tasks_created"`
-	DeduplicatedCallers int     `json:"deduplicated_callers"`
-	BurstReductionPct   float64 `json:"burst_reduction_pct"`
-	WallMS              int64   `json:"wall_ms"`
+	Replicas            int                          `json:"replicas"`
+	DBMaxOpenConns      int                          `json:"db_max_open_conns"`
+	ConcurrentCallers   int                          `json:"concurrent_callers"`
+	SucceededCallers    int                          `json:"succeeded_callers"`
+	Errors              int                          `json:"errors"`
+	UpstreamHitsFired   int                          `json:"upstream_hits_fired"`
+	DBTasksCreated      int64                        `json:"db_tasks_created"`
+	DeduplicatedCallers int                          `json:"deduplicated_callers"`
+	BurstReductionPct   float64                      `json:"burst_reduction_pct"`
+	WallMS              int64                        `json:"wall_ms"`
+	TwoReplica          TwoReplicaSingleflightReport `json:"two_replica_db_unique_fencing"`
 }
 
 type GuardrailsAndDriftReport struct {
@@ -133,20 +158,37 @@ type ScalingConfigResult struct {
 }
 
 type OutboxRecoveryResult struct {
-	Workers        int   `json:"workers"`
-	EnqueuedTasks  int   `json:"enqueued_tasks"`
-	CompletedTasks int64 `json:"completed_tasks"`
-	OutboxPending  int64 `json:"outbox_pending"`
-	DrainWallMS    int64 `json:"drain_wall_ms"`
+	Workload       string  `json:"workload"`
+	Workers        int     `json:"workers"`
+	EnqueuedTasks  int     `json:"enqueued_tasks"`
+	CompletedTasks int64   `json:"completed_tasks"`
+	OutboxPending  int64   `json:"outbox_pending"`
+	DrainWallMS    int64   `json:"drain_wall_ms"`
 	DrainTPS       float64 `json:"drain_tasks_per_sec"`
-	PELRemaining   int64 `json:"pel_remaining"`
+	PELRemaining   int64   `json:"pel_remaining"`
+}
+
+type E2EIngestResult struct {
+	Workload          string  `json:"workload"`
+	DistinctSources   int     `json:"distinct_sources"`
+	Workers           int     `json:"workers"`
+	EnqueuedTasks     int     `json:"enqueued_tasks"`
+	CompletedTasks    int64   `json:"completed_tasks"`
+	JobHitsPersisted  int64   `json:"job_hits_persisted"`
+	GzipFilesVerified int     `json:"gzip_files_verified"`
+	PayloadBytesEach  int     `json:"payload_bytes_each"`
+	DrainWallMS       int64   `json:"drain_wall_ms"`
+	TasksPerSec       float64 `json:"tasks_per_sec"`
+	RowsPerSec        float64 `json:"rows_per_sec"`
+	PELRemaining      int64   `json:"pel_remaining"`
 }
 
 type AsyncBatchComparisonResult struct {
-	EventCount          int     `json:"event_count"`
-	SyncCommitWallMS    int64   `json:"sync_commit_wall_ms"`
-	Async40msFlushWallMS int64  `json:"async_40ms_flush_wall_ms"`
-	SpeedupX            float64 `json:"speedup_x"`
+	EventCount           int     `json:"event_count"`
+	PersistedEvents      int64   `json:"persisted_events"`
+	SyncCommitWallMS     int64   `json:"sync_commit_wall_ms"`
+	Async40msFlushWallMS int64   `json:"async_40ms_flush_wall_ms"`
+	SpeedupX             float64 `json:"speedup_x"`
 }
 
 type CrashTakeoverResult struct {
@@ -161,6 +203,7 @@ type CrashTakeoverResult struct {
 type ReliableAsyncReport struct {
 	AsyncBatchVsSync AsyncBatchComparisonResult `json:"async_batch_vs_sync"`
 	OutboxRecovery   OutboxRecoveryResult       `json:"outbox_recovery"`
+	E2EIngest        E2EIngestResult            `json:"real_e2e_http_db_gzip_ingest"`
 	Scaling          []ScalingConfigResult      `json:"scaling"`
 	ScalingW16VsW1   float64                    `json:"scaling_w16_vs_w1"`
 	ScalingW8VsW1    float64                    `json:"scaling_w8_vs_w1"`
@@ -377,14 +420,17 @@ func evaluateRegressionChecks(e1 ContextEngineeringReport, e2 SingleflightReport
 		{Name: "zero_prompt_injection_leaks", Passed: e1.PromptInjectionLeaks == 0 && e3.PromptInjectionClean, Detail: fmt.Sprintf("leaks=%d clean=%v", e1.PromptInjectionLeaks, e3.PromptInjectionClean)},
 		{Name: "warm_cache_c16_p95_under_50ms", Passed: e1.WarmCacheC16.P95MS > 0 && e1.WarmCacheC16.P95MS < 50.0, Detail: fmt.Sprintf("c16_p95=%.2fms qps=%.1f", e1.WarmCacheC16.P95MS, e1.WarmCacheC16.QPS)},
 		{Name: "singleflight_200_to_1_coalescing", Passed: e2.SucceededCallers == 200 && e2.Errors == 0 && e2.UpstreamHitsFired == 1 && e2.DBTasksCreated == 1 && e2.DeduplicatedCallers == 199, Detail: fmt.Sprintf("replicas=%d pool=%d hits=%d tasks=%d errs=%d dedup=%d/%d", e2.Replicas, e2.DBMaxOpenConns, e2.UpstreamHitsFired, e2.DBTasksCreated, e2.Errors, e2.DeduplicatedCallers, e2.ConcurrentCallers)},
+		{Name: "singleflight_two_replica_200_to_1_unique_key", Passed: e2.TwoReplica.SucceededCallers == 200 && e2.TwoReplica.Errors == 0 && e2.TwoReplica.UpstreamHitsFired == 1 && e2.TwoReplica.DBTasksCreated == 1 && e2.TwoReplica.PostCompleteRefreshOK, Detail: fmt.Sprintf("replicas=%d hits=%d tasks=%d errs=%d post_refresh=%v wall=%dms", e2.TwoReplica.Replicas, e2.TwoReplica.UpstreamHitsFired, e2.TwoReplica.DBTasksCreated, e2.TwoReplica.Errors, e2.TwoReplica.PostCompleteRefreshOK, e2.TwoReplica.WallMS)},
 		{Name: "ssrf_and_robots_blocked", Passed: e3.SSRFBlocked == e3.SSRFChecked && e3.RobotsBlocked, Detail: fmt.Sprintf("ssrf=%d/%d robots=%v", e3.SSRFBlocked, e3.SSRFChecked, e3.RobotsBlocked)},
 		{Name: "circuit_breaker_and_5mb_cap", Passed: e3.CircuitUpstreamHits == 1 && e3.CircuitFastFails == 4 && e3.OversizedBodyCapped, Detail: fmt.Sprintf("upstream=%d fast_fails=%d capped=%v", e3.CircuitUpstreamHits, e3.CircuitFastFails, e3.OversizedBodyCapped)},
 		{Name: "silent_drift_zero_pollution_and_rollback", Passed: e3.DriftFaultsCaught == e3.DriftFaultsInjected && e3.IntactV1RowsAfter == e3.ExpectedV1Rows && e3.DriftEventsPersisted == 3 && e3.RollbackAndV2OK, Detail: fmt.Sprintf("caught=%d/%d intact=%d/%d events=%d rollback=%v", e3.DriftFaultsCaught, e3.DriftFaultsInjected, e3.IntactV1RowsAfter, e3.ExpectedV1Rows, e3.DriftEventsPersisted, e3.RollbackAndV2OK)},
 		{Name: "sandbox_isolated_kill_and_no_env_leak", Passed: e3.SandboxNoEnvLeak && e3.SandboxKillVerified && e3.SandboxKillLatencyMS < 100.0, Detail: fmt.Sprintf("kill_ms=%.3f verified=%v no_env=%v", e3.SandboxKillLatencyMS, e3.SandboxKillVerified, e3.SandboxNoEnvLeak)},
+		{Name: "task_event_async_batch_2000_persisted", Passed: e4.AsyncBatchVsSync.PersistedEvents == int64(e4.AsyncBatchVsSync.EventCount) && e4.AsyncBatchVsSync.EventCount == 2000, Detail: fmt.Sprintf("persisted=%d/%d sync=%dms async=%dms (%.2fx)", e4.AsyncBatchVsSync.PersistedEvents, e4.AsyncBatchVsSync.EventCount, e4.AsyncBatchVsSync.SyncCommitWallMS, e4.AsyncBatchVsSync.Async40msFlushWallMS, e4.AsyncBatchVsSync.SpeedupX)},
 		{Name: "outbox_outage_2000_recovery_zero_pel", Passed: e4.OutboxRecovery.CompletedTasks == int64(e4.OutboxRecovery.EnqueuedTasks) && e4.OutboxRecovery.EnqueuedTasks == 2000 && e4.OutboxRecovery.OutboxPending == 0 && e4.OutboxRecovery.PELRemaining == 0, Detail: fmt.Sprintf("workers=%d done=%d/%d pel=%d drain=%dms (%.1f/s)", e4.OutboxRecovery.Workers, e4.OutboxRecovery.CompletedTasks, e4.OutboxRecovery.EnqueuedTasks, e4.OutboxRecovery.PELRemaining, e4.OutboxRecovery.DrainWallMS, e4.OutboxRecovery.DrainTPS)},
+		{Name: "real_e2e_http_db_gzip_16workers", Passed: e4.E2EIngest.CompletedTasks == int64(e4.E2EIngest.EnqueuedTasks) && e4.E2EIngest.EnqueuedTasks == 160 && e4.E2EIngest.JobHitsPersisted == 1600 && e4.E2EIngest.GzipFilesVerified >= 16 && e4.E2EIngest.PELRemaining == 0, Detail: fmt.Sprintf("tasks=%d/%d hits=%d gz=%d pel=%d tps=%.1f/s rows=%.1f/s", e4.E2EIngest.CompletedTasks, e4.E2EIngest.EnqueuedTasks, e4.E2EIngest.JobHitsPersisted, e4.E2EIngest.GzipFilesVerified, e4.E2EIngest.PELRemaining, e4.E2EIngest.TasksPerSec, e4.E2EIngest.RowsPerSec)},
 		{Name: "worker_crash_xautoclaim_cas_checkpoint_resume", Passed: e4.CrashTakeover.Pages12NotRefetched && e4.CrashTakeover.CASStaleWriteRejected && e4.CrashTakeover.RowsCommitted == 40 && e4.CrashTakeover.PELRemaining == 0, Detail: fmt.Sprintf("pages=%v cas_reject=%v rows=%d pel=%d", e4.CrashTakeover.PageFetchCounts, e4.CrashTakeover.CASStaleWriteRejected, e4.CrashTakeover.RowsCommitted, e4.CrashTakeover.PELRemaining)},
 		{Name: "mcp_trace_100pct_observability", Passed: e5.AllCallsCapturedOK, Detail: fmt.Sprintf("recorded=%d/%d cache_hits=%d err_codes=%v", e5.RecordedCalls, e5.ExpectedCalls, e5.CacheHits, e5.ByErrorCode)},
-		{Name: "bm25_5000_snapshot_top5_recall_100pct", Passed: e1.BM25SnapshotCorpus >= 5000 && e1.BM25RecallQueries >= 10 && e1.BM25Top5RecallPct >= 100.0, Detail: fmt.Sprintf("corpus=%d queries=%d recall=%.1f%% cold_build=%.2fms cached_p95=%.2fms", e1.BM25SnapshotCorpus, e1.BM25RecallQueries, e1.BM25Top5RecallPct, e1.BM25ColdBuildMS, e1.BM25Latency.P95MS)},
+		{Name: "bm25_5000_exact_equivalence_and_covering_index", Passed: e1.BM25SnapshotCorpus >= 5000 && e1.BM25EquivalenceQueries >= 10 && e1.BM25ExactRankMatchPct >= 100.0 && strings.Contains(e1.BM25StampCoverExplainExt, "Using index"), Detail: fmt.Sprintf("corpus=%d eq_match=%.1f%% cover_key=%s extra=%q stamp_p95=%.2fms->%.2fms cached_p95=%.2fms", e1.BM25SnapshotCorpus, e1.BM25ExactRankMatchPct, e1.BM25StampCoverExplainKey, e1.BM25StampCoverExplainExt, e1.BM25StampNonCoverP95MS, e1.BM25StampCoverP95MS, e1.BM25Latency.P95MS)},
 	}
 	passed := 0
 	for _, c := range checks {
@@ -732,19 +778,59 @@ func runContextEngineeringExp(ctx context.Context, db *gorm.DB) (ContextEngineer
 		return ContextEngineeringReport{}, fmt.Errorf("5000-doc BM25 cold search failed: err=%v entries=%d", coldErr, len(coldEv.Entries))
 	}
 
-	var recallHits int
+	// Verify exact rank equivalence: cached inverted index Top-5 MUST match
+	// brute-force linear BM25 Top-5 identically across all 10 multi-term queries.
+	var exactRankMatches int
+	var rawOrderedBlobs []pipeline.SnapshotBlob
+	_ = db.WithContext(ctx).Where("source_id IN ?", []string{"evidence_corpus_5k"}).Order("fetched_at DESC").Limit(5000).Find(&rawOrderedBlobs).Error
 	for _, rq := range recallQueries {
-		ev, sErr := bm25Store.SearchEvidence(ctx, []string{"evidence_corpus_5k"}, rq.Query, "", "", 5, "http://127.0.0.1:8080")
-		if sErr == nil {
-			for _, hit := range ev.Entries {
-				if hit.SnapshotRef == rq.ExpectedSnapshotRef {
-					recallHits++
+		cachedEv, sErr := bm25Store.SearchEvidence(ctx, []string{"evidence_corpus_5k"}, rq.Query, "", "", 5, "http://127.0.0.1:8080")
+		linearEv := pipeline.RankEvidenceBlobs(rawOrderedBlobs, rq.Query, "", 5, "http://127.0.0.1:8080")
+		if sErr == nil && len(cachedEv.Entries) > 0 && len(cachedEv.Entries) == len(linearEv.Entries) {
+			same := true
+			for idx := range cachedEv.Entries {
+				if cachedEv.Entries[idx].SnapshotRef != linearEv.Entries[idx].SnapshotRef {
+					same = false
 					break
 				}
 			}
+			if same {
+				exactRankMatches++
+			}
 		}
 	}
-	bm25Recall := round2(100.0 * float64(recallHits) / float64(len(recallQueries)))
+	bm25ExactMatch := round2(100.0 * float64(exactRankMatches) / float64(len(recallQueries)))
+
+	// Verify MySQL EXPLAIN & P95 latency for the BM25 version-stamp SQL:
+	// compare old non-covering idx_snapshot_source_fetched (table lookup 回表)
+	// vs new covering index idx_snapshot_source_cover (Using index, 0 回表).
+	_ = db.WithContext(ctx).Exec("ANALYZE TABLE snapshot_blobs").Error
+	explainStamp := func(hint string) (string, string) {
+		var rows []map[string]any
+		sqlStr := "EXPLAIN SELECT COUNT(*) AS cnt, MAX(job_id) AS max_job, MAX(snapshot_ref) AS max_ref, MAX(fetched_at) AS max_at FROM snapshot_blobs " + hint + " WHERE source_id IN ('evidence_corpus_5k')"
+		if err := db.WithContext(ctx).Raw(sqlStr).Scan(&rows).Error; err != nil || len(rows) == 0 {
+			return "", ""
+		}
+		return fmt.Sprint(rows[0]["key"]), fmt.Sprint(rows[0]["Extra"])
+	}
+	nonCoverKey, nonCoverExtra := explainStamp("FORCE INDEX (idx_snapshot_source_fetched)")
+	coverKey, coverExtra := explainStamp("")
+
+	benchStampSQL := func(hint string) float64 {
+		durs := make([]float64, 50)
+		sqlStr := "SELECT COUNT(*) AS cnt, MAX(job_id) AS max_job, MAX(snapshot_ref) AS max_ref, MAX(fetched_at) AS max_at FROM snapshot_blobs " + hint + " WHERE source_id IN ('evidence_corpus_5k')"
+		for i := range durs {
+			t0 := time.Now()
+			var r struct {
+				Cnt int64
+			}
+			_ = db.WithContext(ctx).Raw(sqlStr).Scan(&r).Error
+			durs[i] = float64(time.Since(t0).Microseconds()) / 1000.0
+		}
+		return computeLatencyStats(durs).P95MS
+	}
+	nonCoverP95 := benchStampSQL("FORCE INDEX (idx_snapshot_source_fetched)")
+	coverP95 := benchStampSQL("")
 
 	// Stage 1: Uncached DB scan + full index rebuild (10 samples), Stage 3: Warm cached query P95 (50 samples).
 	bm25UncachedDurs := make([]float64, 10)
@@ -794,8 +880,14 @@ func runContextEngineeringExp(ctx context.Context, db *gorm.DB) (ContextEngineer
 		BM25MinDocBytes:             minDocBytes,
 		BM25MaxDocBytes:             maxDocBytes,
 		BM25AvgDocBytes:             totalDocBytes / len(bm25Blobs),
-		BM25RecallQueries:           len(recallQueries),
-		BM25Top5RecallPct:           bm25Recall,
+		BM25EquivalenceQueries:      len(recallQueries),
+		BM25ExactRankMatchPct:       bm25ExactMatch,
+		BM25StampNonCoverExplainKey: nonCoverKey,
+		BM25StampNonCoverExplainExt: nonCoverExtra,
+		BM25StampNonCoverP95MS:      nonCoverP95,
+		BM25StampCoverExplainKey:    coverKey,
+		BM25StampCoverExplainExt:    coverExtra,
+		BM25StampCoverP95MS:         coverP95,
 		BM25ColdBuildMS:             bm25ColdBuildMS,
 		BM25UncachedLatency:         computeLatencyStats(bm25UncachedDurs),
 		BM25Latency:                 computeLatencyStats(bm25Durs),
@@ -909,6 +1001,67 @@ func runSingleflightExp(ctx context.Context, db *gorm.DB, rclient *redis.Client,
 	hits := int(upstreamHits.Load())
 	burstRed := round2(100.0 * (1.0 - float64(hits)/float64(callers)))
 
+	// E2b: 2 independent Service replicas (separate in-memory dedupFlights maps) sharing
+	// the SAME MySQL DB & Redis Stream. Each replica receives 100 concurrent force_refresh
+	// calls simultaneously -> MySQL UNIQUE(inflight_dedup_key) collapses cross-replica race
+	// into strictly 1 DB task and 1 upstream hit, then releases the key to NULL on completion.
+	svcB, err := connector.NewService(db, gov, store, connector.ServiceConfig{SnapshotDir: snapDir})
+	if err != nil {
+		return SingleflightReport{}, fmt.Errorf("init replica B: %w", err)
+	}
+	upstreamHits.Store(0)
+	var before2Rep int64
+	db.Model(&taskmodel.CrawlTask{}).Where("source_id = ?", "sf_target").Count(&before2Rep)
+
+	const perReplica = 100
+	start2Ch := make(chan struct{})
+	var ok2, err2, dedup2 atomic.Int32
+	var wg2 sync.WaitGroup
+	wall2Start := time.Now()
+	for rIdx, replica := range []*connector.Service{svc, svcB} {
+		_ = rIdx
+		repSvc := replica
+		for i := 0; i < perReplica; i++ {
+			wg2.Add(1)
+			go func() {
+				defer wg2.Done()
+				<-start2Ch
+				res, rErr := repSvc.RunConnector(ctx, connector.RunConnectorInput{
+					SourceID:     "sf_target",
+					ForceRefresh: true,
+					WaitMS:       25000,
+					Query:        &pipeline.RecordQuery{Fields: []string{"id", "title"}, Limit: 5},
+				}, "http://127.0.0.1:8080")
+				if rErr != nil {
+					err2.Add(1)
+					return
+				}
+				if res.Status == "succeeded" {
+					ok2.Add(1)
+				}
+				if res.Deduplicated {
+					dedup2.Add(1)
+				}
+			}()
+		}
+	}
+	close(start2Ch)
+	wg2.Wait()
+	wall2MS := time.Since(wall2Start).Milliseconds()
+
+	var after2Rep int64
+	db.Model(&taskmodel.CrawlTask{}).Where("source_id = ?", "sf_target").Count(&after2Rep)
+	hits2 := int(upstreamHits.Load())
+
+	// Verify inflight_dedup_key was cleared to NULL on completion: a fresh force_refresh MUST succeed.
+	postRes, postErr := svcB.RunConnector(ctx, connector.RunConnectorInput{
+		SourceID:     "sf_target",
+		ForceRefresh: true,
+		WaitMS:       15000,
+		Query:        &pipeline.RecordQuery{Fields: []string{"id"}, Limit: 1},
+	}, "http://127.0.0.1:8080")
+	postOK := postErr == nil && postRes.Status == "succeeded" && !postRes.Deduplicated
+
 	return SingleflightReport{
 		Replicas:            1,
 		DBMaxOpenConns:      64,
@@ -920,6 +1073,19 @@ func runSingleflightExp(ctx context.Context, db *gorm.DB, rclient *redis.Client,
 		DeduplicatedCallers: int(deduped.Load()),
 		BurstReductionPct:   burstRed,
 		WallMS:              wallMS,
+		TwoReplica: TwoReplicaSingleflightReport{
+			Replicas:              2,
+			CallersPerReplica:     perReplica,
+			ConcurrentCallers:     2 * perReplica,
+			SucceededCallers:      int(ok2.Load()),
+			Errors:                int(err2.Load()),
+			UpstreamHitsFired:     hits2,
+			DBTasksCreated:        after2Rep - before2Rep,
+			DeduplicatedCallers:   int(dedup2.Load()),
+			BurstReductionPct:     round2(100.0 * (1.0 - float64(hits2)/float64(2*perReplica))),
+			WallMS:                wall2MS,
+			PostCompleteRefreshOK: postOK,
+		},
 	}, nil
 }
 
@@ -1250,8 +1416,11 @@ func runReliableAsyncExp(ctx context.Context, db *gorm.DB, rclient *redis.Client
 		if asyncMS <= 0 {
 			asyncMS = 1
 		}
+		var persistedAsync int64
+		db.Model(&taskmodel.TaskEvent{}).Where("task_id = ?", seedTask.ID).Count(&persistedAsync)
 		rep.AsyncBatchVsSync = AsyncBatchComparisonResult{
 			EventCount:           evCount,
+			PersistedEvents:      persistedAsync,
 			SyncCommitWallMS:     syncMS,
 			Async40msFlushWallMS: asyncMS,
 			SpeedupX:             round2(float64(syncMS) / float64(asyncMS)),
@@ -1316,6 +1485,7 @@ func runReliableAsyncExp(ctx context.Context, db *gorm.DB, rclient *redis.Client
 			tps = round2(float64(doneCnt) / (float64(drainMS) / 1000.0))
 		}
 		rep.OutboxRecovery = OutboxRecoveryResult{
+			Workload:       "15ms_simulated_io_dispatch_framework",
 			Workers:        workers,
 			EnqueuedTasks:  total,
 			CompletedTasks: doneCnt,
@@ -1323,6 +1493,192 @@ func runReliableAsyncExp(ctx context.Context, db *gorm.DB, rclient *redis.Client
 			DrainWallMS:    drainMS,
 			DrainTPS:       tps,
 			PELRemaining:   pelCount,
+		}
+	}
+
+	// E4d: Real end-to-end HTTP + JSON parse + IngestBatchTx (MySQL) + synchronous .gz archival
+	// throughput across 16 distinct sources and 16 Workers (160 tasks × 10 rows = 1,600 rows).
+	{
+		stream := streamPrefix + ":e2e160"
+		group := "e2e-workers"
+		_ = rclient.Del(ctx, stream).Err()
+		defer rclient.Del(ctx, stream)
+		if err := rclient.XGroupCreateMkStream(ctx, stream, group, "0").Err(); err != nil {
+			return rep, err
+		}
+		setStreamConfig(stream, group)
+		db.Exec("DELETE FROM task_outboxes")
+
+		// Real loopback HTTP server returning authentic ~12 KB JSON payload per source/batch.
+		etcdPage1 := evalfixtures.EtcdReleasesPages()[0]
+		var realReleases []map[string]any
+		_ = json.Unmarshal([]byte(etcdPage1), &realReleases)
+		type compactItem struct {
+			ID          string `json:"id"`
+			TagName     string `json:"tag_name"`
+			PublishedAt string `json:"published_at"`
+			Body        string `json:"body"`
+		}
+		buildSourcePayload := func(srcIdx, batchIdx int) string {
+			items := make([]compactItem, 0, 10)
+			for i := 0; i < 10 && i < len(realReleases); i++ {
+				tag, _ := realReleases[i]["tag_name"].(string)
+				pub, _ := realReleases[i]["published_at"].(string)
+				body, _ := realReleases[i]["body"].(string)
+				if len(body) > 950 {
+					body = body[:950]
+				}
+				items = append(items, compactItem{
+					ID:          fmt.Sprintf("s%02d-b%02d-%s", srcIdx, batchIdx, tag),
+					TagName:     tag,
+					PublishedAt: pub,
+					Body:        body,
+				})
+			}
+			b, _ := json.Marshal(items)
+			return string(b)
+		}
+		samplePayloadLen := len(buildSourcePayload(0, 0))
+
+		replaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rawU := r.URL.Query().Get("url")
+			u, _ := url.Parse(rawU)
+			sIdx, _ := strconv.Atoi(u.Query().Get("src"))
+			bIdx, _ := strconv.Atoi(u.Query().Get("batch"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, buildSourcePayload(sIdx, bIdx))
+		}))
+		defer replaySrv.Close()
+
+		e2eCfg := fetchgov.DefaultConfig()
+		e2eCfg.RespectRobots = false
+		e2eCfg.RequestsPerSec = 2000
+		e2eCfg.Burst = 2000
+		e2eCfg.ReplayUpstream = replaySrv.URL
+		e2eCfg.ReplayDomains = []string{"e2e.bench.example"}
+		e2eGov, err := fetchgov.NewSafeClient(e2eCfg)
+		if err != nil {
+			return rep, err
+		}
+		defer e2eGov.Close()
+
+		e2eSnapDir, err := os.MkdirTemp("", "gorelay-suite-e2e-*")
+		if err != nil {
+			return rep, err
+		}
+		defer os.RemoveAll(e2eSnapDir)
+		e2eStore := pipeline.NewStore(db, e2eSnapDir)
+		defer e2eStore.WaitSnapshots()
+		e2eSvc, err := connector.NewService(db, e2eGov, e2eStore, connector.ServiceConfig{SnapshotDir: e2eSnapDir})
+		if err != nil {
+			return rep, err
+		}
+
+		const numSources = 16
+		const batchesPerSource = 10
+		const e2eWorkers = 16
+		const totalE2E = numSources * batchesPerSource
+		for s := 0; s < numSources; s++ {
+			sid := fmt.Sprintf("e2e_bench_src_%02d", s)
+			db.Create(&connector.Connector{
+				SourceID: sid, Kind: connector.KindDiscovery, Executor: connector.ExecutorHTTPAPI,
+				Domain: "e2e.bench.example", URLPattern: fmt.Sprintf("https://e2e.bench.example/feed?src=%d&batch={batch}", s),
+				ActiveVersion: 1, Status: connector.StatusActive,
+			})
+			db.Create(&connector.ConnectorVersion{
+				SourceID: sid, Version: 1, Executor: connector.ExecutorHTTPAPI, ArtifactHash: fmt.Sprintf("e2e-v1-%d", s),
+				InputSchema:  `{"type":"object","properties":{"batch":{"type":"string"}}}`,
+				SpecOrCode:   fmt.Sprintf(`{"url_template":"https://e2e.bench.example/feed?src=%d&batch={batch}","items_path":"","pagination":"none"}`, s),
+				OutputSchema: `{"entity_keys":["id"],"min_rows":10,"fields":[{"name":"id","type":"string","required":true},{"name":"tag_name","type":"string","required":true},{"name":"published_at","type":"string"},{"name":"body","type":"source_text"}]}`,
+			})
+		}
+
+		e2eTaskIDs := make([]uint64, 0, totalE2E)
+		for b := 0; b < batchesPerSource; b++ {
+			for s := 0; s < numSources; s++ {
+				sid := fmt.Sprintf("e2e_bench_src_%02d", s)
+				tRow := taskmodel.CrawlTask{
+					RequestKey:       fmt.Sprintf("e2e-%d-%d-%d", time.Now().UnixNano(), s, b),
+					SourceID:         sid,
+					ConnectorVersion: 1,
+					Executor:         connector.ExecutorHTTPAPI,
+					URL:              fmt.Sprintf("https://e2e.bench.example/feed?src=%d&batch=%d", s, b),
+					ParamsJSON:       fmt.Sprintf(`{"batch":"%d"}`, b),
+					HitType:          connector.HitAPIReuse,
+					HitsTracked:      true,
+				}
+				if err := repository.CreateQueuedCrawlTaskWithOutboxOn(ctx, db, &tRow); err != nil {
+					return rep, err
+				}
+				e2eTaskIDs = append(e2eTaskIDs, tRow.ID)
+			}
+		}
+
+		e2eRunCtx, e2eCancel := context.WithCancel(ctx)
+		e2eStart := time.Now()
+		stopE2E := startPublisherAndWorkers(e2eRunCtx, rclient, stream, group, e2eWorkers, 50*time.Millisecond, e2eSvc.ExecuteConnectorTask)
+		if err := waitAllTasksSucceeded(ctx, db, e2eTaskIDs, 60*time.Second); err != nil {
+			e2eCancel()
+			stopE2E()
+			return rep, fmt.Errorf("e2e 160 ingest timeout: %w", err)
+		}
+		e2eWallMS := time.Since(e2eStart).Milliseconds()
+		e2eCancel()
+		stopE2E()
+
+		var e2eDone int64
+		db.Model(&taskmodel.CrawlTask{}).Where("id IN ? AND status = ?", e2eTaskIDs, taskmodel.StatusSucceeded).Count(&e2eDone)
+		var e2eHits int64
+		db.Model(&pipeline.JobRecordHit{}).Where("job_id IN ?", e2eTaskIDs).Count(&e2eHits)
+		var e2eBlobs []pipeline.SnapshotBlob
+		db.Model(&pipeline.SnapshotBlob{}).Where("job_id IN ?", e2eTaskIDs).Find(&e2eBlobs)
+		gzOK := 0
+		for _, bl := range e2eBlobs {
+			if bl.GzipPath == "" {
+				continue
+			}
+			f, fErr := os.Open(bl.GzipPath)
+			if fErr != nil {
+				continue
+			}
+			gr, gErr := gzip.NewReader(f)
+			if gErr != nil {
+				f.Close()
+				continue
+			}
+			rawBytes, rErr := io.ReadAll(gr)
+			gr.Close()
+			f.Close()
+			if rErr == nil {
+				sum := sha256.Sum256(rawBytes)
+				if hex.EncodeToString(sum[:]) == bl.SnapshotRef {
+					gzOK++
+				}
+			}
+		}
+		e2ePEL := int64(0)
+		if pel, pErr := rclient.XPending(ctx, stream, group).Result(); pErr == nil && pel != nil {
+			e2ePEL = pel.Count
+		}
+		e2eTPS, e2eRPS := 0.0, 0.0
+		if e2eWallMS > 0 {
+			sec := float64(e2eWallMS) / 1000.0
+			e2eTPS = round2(float64(e2eDone) / sec)
+			e2eRPS = round2(float64(e2eHits) / sec)
+		}
+		rep.E2EIngest = E2EIngestResult{
+			Workload:          "real_http_json_parse_mysql_tx_sync_gzip",
+			DistinctSources:   numSources,
+			Workers:           e2eWorkers,
+			EnqueuedTasks:     totalE2E,
+			CompletedTasks:    e2eDone,
+			JobHitsPersisted:  e2eHits,
+			GzipFilesVerified: gzOK,
+			PayloadBytesEach:  samplePayloadLen,
+			DrainWallMS:       e2eWallMS,
+			TasksPerSec:       e2eTPS,
+			RowsPerSec:        e2eRPS,
+			PELRemaining:      e2ePEL,
 		}
 	}
 

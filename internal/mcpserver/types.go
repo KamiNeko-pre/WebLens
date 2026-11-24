@@ -131,6 +131,7 @@ type JobDataInput struct {
 	Queries  map[string]map[string]any `json:"queries,omitempty" jsonschema:"Up to 4 named views (name -> same schema as query), returned in data.views."`
 	Cursor   string                    `json:"cursor,omitempty" jsonschema:"Next cursor from a truncated query."`
 	Cancel   bool                      `json:"cancel,omitempty" jsonschema:"Set true to cancel a running job."`
+	RawPage  bool                      `json:"-"`
 }
 
 type SearchEvidenceInput struct {

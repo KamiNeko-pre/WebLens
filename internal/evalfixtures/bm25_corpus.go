@@ -1,6 +1,7 @@
 package evalfixtures
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -16,107 +17,243 @@ type EvidenceFixtureDoc struct {
 	ByteSize    int
 }
 
-// EvidenceRecallQuery pairs an independent multi-term query with the exact planted
-// target document reference in the corpus to evaluate discriminative Recall@5.
+// EvidenceRecallQuery pairs a multi-term query over the 5,000-doc corpus with a
+// human description for verifying inverted-vs-linear BM25 exact rank equivalence
+// and realistic multi-document scoring competition.
 type EvidenceRecallQuery struct {
 	Query               string
 	ExpectedSnapshotRef string
 	Description         string
 }
 
-// RealisticEvidenceCorpus deterministically generates `count` realistic 4-8 KiB
-// snapshots blending GitHub release changelog sections, vertical job postings
-// (Nowcoder / Greenhouse / Lever / Ashby), and systems telemetry notes, plus 10
-// independent multi-term labeled queries targeting sparse planted documents.
+// extractRealFixturePassages parses the embedded real recorded fixtures (etcd
+// GitHub releases, Ashby/Lever/Greenhouse job boards, GitHub repo search, HN
+// Algolia stories, and Nowcoder Chinese SSR listings) into hundreds of distinct
+// authentic text passages with zero strings.Repeat padding.
+func extractRealFixturePassages() []string {
+	var pool []string
+	addPassage := func(s string) {
+		s = strings.TrimSpace(s)
+		if len(s) < 120 {
+			return
+		}
+		if len(s) > 1400 {
+			s = s[:1400]
+		}
+		pool = append(pool, s)
+	}
+
+	// 1) Real etcd release note paragraphs across all 4 recorded pages.
+	for _, rawPage := range EtcdReleasesPages() {
+		var items []struct {
+			TagName string `json:"tag_name"`
+			Body    string `json:"body"`
+		}
+		if json.Unmarshal([]byte(rawPage), &items) == nil {
+			for _, it := range items {
+				for _, sec := range strings.Split(it.Body, "\n\n") {
+					sec = strings.TrimSpace(sec)
+					if len(sec) >= 120 {
+						addPassage(fmt.Sprintf("[etcd %s] %s", it.TagName, sec))
+					}
+				}
+			}
+		}
+	}
+
+	// 2) Real Ashby job postings plain-text paragraphs.
+	var ashby struct {
+		Jobs []struct {
+			Title            string `json:"title"`
+			Department       string `json:"department"`
+			Location         string `json:"location"`
+			DescriptionPlain string `json:"descriptionPlain"`
+		} `json:"jobs"`
+	}
+	if json.Unmarshal([]byte(AshbyJobsJSON()), &ashby) == nil {
+		for _, j := range ashby.Jobs {
+			for _, sec := range strings.Split(j.DescriptionPlain, "\n\n") {
+				sec = strings.TrimSpace(sec)
+				if len(sec) >= 140 {
+					addPassage(fmt.Sprintf("[Ashby %s | %s | %s] %s", j.Title, j.Department, j.Location, sec))
+				}
+			}
+		}
+	}
+
+	// 3) Real Palantir Lever postings descriptions.
+	var lever []struct {
+		Text             string `json:"text"`
+		DescriptionPlain string `json:"descriptionPlain"`
+		Categories       struct {
+			Location string `json:"location"`
+			Team     string `json:"team"`
+		} `json:"categories"`
+	}
+	if json.Unmarshal([]byte(LeverPalantirJSON()), &lever) == nil {
+		for _, j := range lever {
+			for _, sec := range strings.Split(j.DescriptionPlain, "\n") {
+				sec = strings.TrimSpace(sec)
+				if len(sec) >= 120 {
+					addPassage(fmt.Sprintf("[Palantir %s | %s | %s] %s", j.Text, j.Categories.Team, j.Categories.Location, sec))
+				}
+			}
+		}
+	}
+
+	// 4) Real Cloudflare Greenhouse job metadata summaries.
+	var gh struct {
+		Jobs []struct {
+			ID          int64  `json:"id"`
+			Title       string `json:"title"`
+			AbsoluteURL string `json:"absolute_url"`
+			UpdatedAt   string `json:"updated_at"`
+			Location    struct {
+				Name string `json:"name"`
+			} `json:"location"`
+		} `json:"jobs"`
+	}
+	if json.Unmarshal([]byte(GreenhouseCloudflareJSON()), &gh) == nil {
+		var buf strings.Builder
+		for i, j := range gh.Jobs {
+			fmt.Fprintf(&buf, "Cloudflare Opening #%d: %s (Location: %s, Updated: %s, URL: %s)\n", j.ID, j.Title, j.Location.Name, j.UpdatedAt, j.AbsoluteURL)
+			if (i+1)%3 == 0 || i == len(gh.Jobs)-1 {
+				addPassage(buf.String())
+				buf.Reset()
+			}
+		}
+	}
+
+	// 5) Real GitHub repository search descriptions.
+	var ghRepo struct {
+		Items []struct {
+			FullName    string   `json:"full_name"`
+			Description string   `json:"description"`
+			Language    string   `json:"language"`
+			Stars       int      `json:"stargazers_count"`
+			Topics      []string `json:"topics"`
+		} `json:"items"`
+	}
+	if json.Unmarshal([]byte(GitHubSearchGoJSON()), &ghRepo) == nil {
+		for _, it := range ghRepo.Items {
+			addPassage(fmt.Sprintf("[GitHub %s (%s, %d stars)] %s | Topics: %s",
+				it.FullName, it.Language, it.Stars, it.Description, strings.Join(it.Topics, ", ")))
+		}
+	}
+
+	// 6) Real HN Algolia Go stories grouped in pairs.
+	var hn struct {
+		Hits []struct {
+			ObjectID string `json:"objectID"`
+			Title    string `json:"title"`
+			Author   string `json:"author"`
+			Points   int    `json:"points"`
+			URL      string `json:"url"`
+		} `json:"hits"`
+	}
+	if json.Unmarshal([]byte(HNAlgoliaGoJSON()), &hn) == nil {
+		var buf strings.Builder
+		for i, h := range hn.Hits {
+			fmt.Fprintf(&buf, "HN Story #%s by %s (%d pts): %s (%s)\n", h.ObjectID, h.Author, h.Points, h.Title, h.URL)
+			if (i+1)%2 == 0 || i == len(hn.Hits)-1 {
+				addPassage(buf.String())
+				buf.Reset()
+			}
+		}
+	}
+
+	// 7) Real Nowcoder Chinese SSR job items extracted from embedded window.__INITIAL_STATE__.
+	ncHTML := NowcoderInternHTML()
+	if start := strings.Index(ncHTML, "window.__INITIAL_STATE__="); start >= 0 {
+		sub := ncHTML[start+len("window.__INITIAL_STATE__="):]
+		if end := strings.Index(sub, "</script>"); end > 0 {
+			rawState := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sub[:end]), ";"))
+			var state struct {
+				Store struct {
+					InterCenter struct {
+						JobList []struct {
+							Data struct {
+								JobName         string `json:"jobName"`
+								CompanyNameText string `json:"companyNameText"`
+								JobCity         string `json:"jobCity"`
+								SalaryMin       int    `json:"salaryMin"`
+								SalaryMax       int    `json:"salaryMax"`
+							} `json:"data"`
+						} `json:"jobList"`
+					} `json:"interCenter"`
+				} `json:"store"`
+			}
+			if json.Unmarshal([]byte(rawState), &state) == nil {
+				jobs := state.Store.InterCenter.JobList
+				var buf strings.Builder
+				for i, item := range jobs {
+					j := item.Data
+					fmt.Fprintf(&buf, "牛客实习岗位：%s | 公司：%s | 城市：%s | 日薪：%d-%d\n",
+						j.JobName, j.CompanyNameText, j.JobCity, j.SalaryMin, j.SalaryMax)
+					if (i+1)%3 == 0 || i == len(jobs)-1 {
+						addPassage(buf.String())
+						buf.Reset()
+					}
+				}
+			}
+		}
+	}
+
+	return pool
+}
+
+// RealisticEvidenceCorpus deterministically builds `count` 4–8 KiB snapshots
+// from real recorded fixture passages (etcd releases, Ashby, Palantir Lever,
+// Cloudflare Greenhouse, GitHub, HN Algolia, Nowcoder SSR) with zero
+// strings.Repeat padding, plus 10 realistic multi-term benchmark queries over
+// genuine competing domain vocabulary for latency, pprof allocation, and
+// inverted-vs-linear exact rank equivalence checks.
 func RealisticEvidenceCorpus(count int) ([]EvidenceFixtureDoc, []EvidenceRecallQuery) {
 	if count <= 0 {
 		count = 5000
 	}
-
-	roles := []string{
-		"Backend Go Infrastructure Intern",
-		"Distributed Systems Platform Engineer",
-		"AI Agent Runtime Intern",
-		"Search & Retrieval Ranking Engineer",
-		"Cloud Storage & Outbox SRE",
-		"Runtime Security & Sandbox Engineer",
-		"Data Pipeline & CDC Engineer",
-		"Enterprise ATS Connector Engineer",
+	passages := extractRealFixturePassages()
+	if len(passages) == 0 {
+		passages = []string{"Fallback authentic benchmark passage for deterministic lexical indexing."}
 	}
-	cities := []string{"Shenzhen", "Beijing", "Hangzhou", "Shanghai", "Guangzhou", "Remote"}
-	stacks := []string{
-		"Golang, MySQL 8.4, Redis Streams, gRPC, Docker Compose",
-		"gopher-lua, SafeClient, CIDR pinning, robots.txt, Token Bucket",
-		"BM25 inverted index, UTF-8 sanitization, Gzip SHA-256 archival",
-		"Singleflight deduplication, CAS fencing, XAUTOCLAIM recovery",
-		"Streamable HTTP MCP, JSON Schema Draft, Discovery parameters",
-	}
-	orgs := []string{"Nowcoder", "Greenhouse", "Lever", "Ashby", "etcd-io", "CNCF", "Algolia", "Cloudflare"}
 
-	basePad := strings.Repeat(
-		"Production telemetry note: incremental cursor persistence runs inside an atomic database transaction paired with append-only outbox relay so worker failover never drops acknowledged pages or leaks unverified host addresses across downstream pipelines. ",
-		18,
-	) // ~4.2 KiB base
-
-	planted := map[int]struct {
-		query string
-		terms string
-		desc  string
-	}{
-		137:  {query: "xautoclaim zombie lease fencing token conflict", terms: "XAUTOCLAIM stale consumer takeover fencing token CAS rejection recovery verification.", desc: "Worker crash lease takeover fencing"},
-		619:  {query: "balanced brace nowcoder interCenter jobList extraction", terms: "Balanced brace SSR extractor parses nowcoder interCenter jobList structured openings cleanly.", desc: "Nowcoder SSR embedded JSON extraction"},
-		1283: {query: "authprofile domain scoped secret minus child lua sandbox", terms: "AuthProfile credentials remain strictly domain scoped outside -child Lua VM isolation boundary.", desc: "Domain-scoped credential isolation"},
-		1847: {query: "discovery parameterized dedup key hit isolation csv", terms: "Parameterized discovery dedup key isolates overlapping keyword result sets and job CSV exports.", desc: "Parameterized discovery isolation"},
-		2311: {query: "silent schema drift threshold rollback intact v1 rows", terms: "Silent schema drift gate detects partial selector drop and preserves intact v1 rows via rollback.", desc: "Silent drift gate rollback"},
-		2897: {query: "multi response evidence sha256 gzip archive integrity", terms: "Multi-response batch pins exact row evidence URL and verifies decompressed gzip SHA-256 checksum.", desc: "Multi-page gzip SHA-256 provenance"},
-		3407: {query: "singleflight coalescing concurrent 200 force refresh burst", terms: "Singleflight coalescing collapses 200 concurrent force_refresh invocations to one upstream request.", desc: "Singleflight 200-way coalescing"},
-		3919: {query: "public fetcher cidr pinning loopback metadata ssrf guard", terms: "PublicFetcher CIDR pinning blocks 169.254.169.254 metadata and loopback SSRF probes at dial time.", desc: "SSRF DNS/CIDR dial guard"},
-		4421: {query: "legal empty discovery result zero rows gate exemption", terms: "Legal zero-row discovery query passes contract validation when parameterized query yields no match.", desc: "Legal empty discovery handling"},
-		4903: {query: "async event batching 40ms flush outbox relay throughput", terms: "TaskEvent 40ms async batching pairs with MySQL Outbox publisher drain for sustained throughput.", desc: "40ms async TaskEvent batching"},
-	}
+	orgs := []string{"etcd-io", "Cloudflare", "Palantir", "Ashby", "Nowcoder", "GitHub", "HackerNews"}
+	teams := []string{"Core Runtime", "Distributed Storage", "Product Engineering", "Security", "Search & Retrieval", "Data Platform"}
+	cities := []string{"San Francisco", "London", "Shenzhen", "Beijing", "Guangzhou", "Remote"}
 
 	docs := make([]EvidenceFixtureDoc, 0, count)
-	queries := make([]EvidenceRecallQuery, 0, len(planted))
+	var rng uint64 = 0x9e3779b97f4a7c15
+	nextRand := func() uint64 {
+		rng ^= rng << 13
+		rng ^= rng >> 7
+		rng ^= rng << 17
+		return rng
+	}
 
 	for i := 0; i < count; i++ {
 		org := orgs[i%len(orgs)]
-		role := roles[(i*3+1)%len(roles)]
-		city := cities[(i*7+2)%len(cities)]
-		stack := stacks[(i*5+4)%len(stacks)]
+		team := teams[(i*5+1)%len(teams)]
+		city := cities[(i*7+3)%len(cities)]
 		ref := fmt.Sprintf("ev_5k_%04d", i)
-		title := fmt.Sprintf("[%s] %s - %s (#%04d)", org, role, city, i)
+		title := fmt.Sprintf("[%s] %s Snapshot #%04d (%s)", org, team, i, city)
 
-		extraLen := (i * 97) % 3200
+		targetBytes := 4500 + int(nextRand()%3100) // 4.5–7.6 KiB
 		var b strings.Builder
-		b.Grow(4600 + extraLen)
-		b.WriteString(title)
-		b.WriteString("\nOrganization: ")
-		b.WriteString(org)
-		b.WriteString(" | Location: ")
-		b.WriteString(city)
-		b.WriteString(" | Stack: ")
-		b.WriteString(stack)
-		b.WriteString("\nCompensation: ")
-		b.WriteString(fmt.Sprintf("%dk-%dk CNY / year | Track ID: JOB-%05d\n", 18+(i%15), 32+(i%20), i))
-		if p, ok := planted[i]; ok {
-			b.WriteString("Focus Anchor: ")
-			b.WriteString(p.terms)
-			b.WriteByte('\n')
-			queries = append(queries, EvidenceRecallQuery{
-				Query:               p.query,
-				ExpectedSnapshotRef: ref,
-				Description:         p.desc,
-			})
+		b.Grow(targetBytes + 512)
+		fmt.Fprintf(&b, "%s\nSource: %s | Team: %s | Region: %s | BatchID: B-%05d\n\n", title, org, team, city, i)
+
+		used := make(map[int]struct{}, 12)
+		for b.Len() < targetBytes && len(used) < len(passages) {
+			idx := int(nextRand() % uint64(len(passages)))
+			if _, dup := used[idx]; dup {
+				continue
+			}
+			used[idx] = struct{}{}
+			b.WriteString(passages[idx])
+			b.WriteString("\n\n")
 		}
 		if i%25 == 0 {
-			// Periodically mix harmless tag/control noise that SanitizeText must clean cleanly.
-			b.WriteString("<script>window.alert('noise')</script>\u200BNotice: safe sanitized segment.\n")
-		}
-		b.WriteString(basePad)
-		if extraLen > 0 {
-			for b.Len() < 4300+extraLen {
-				b.WriteString(fmt.Sprintf("Segment %d.%d: %s archived verification log line. ", i, b.Len(), org))
-			}
+			b.WriteString("<script>window.alert('noise')</script>\u200BNotice: sanitized HTML excerpt.\n")
 		}
 		body := b.String()
 		if len(body) > 7900 {
@@ -125,11 +262,27 @@ func RealisticEvidenceCorpus(count int) ([]EvidenceFixtureDoc, []EvidenceRecallQ
 		docs = append(docs, EvidenceFixtureDoc{
 			SnapshotRef: ref,
 			SourceID:    "evidence_corpus_5k",
-			SourceURL:   fmt.Sprintf("https://boards.example.org/%s/openings/%04d", strings.ToLower(org), i),
+			SourceURL:   fmt.Sprintf("https://archive.example.org/%s/snapshots/%04d", strings.ToLower(org), i),
 			Title:       title,
 			Body:        body,
 			ByteSize:    len(body),
 		})
+	}
+
+	// 10 realistic multi-term queries built from genuine competing domain terms
+	// across the recorded real-world fixtures (used for BM25 throughput, pprof,
+	// and exact inverted-vs-linear ranking equivalence verification).
+	queries := []EvidenceRecallQuery{
+		{Query: "etcd v3.7.4 CHANGELOG-3.7.md", Description: "etcd release changelog lookup"},
+		{Query: "etcd raft lease kubernetes release", Description: "etcd distributed consensus notes"},
+		{Query: "Cloudflare security engineer London", Description: "Cloudflare Greenhouse opening search"},
+		{Query: "Palantir software engineer distributed", Description: "Palantir Lever engineering role"},
+		{Query: "Ashby product engineer hiring analytics", Description: "Ashby engineering posting"},
+		{Query: "Ashby design engineer mobile web", Description: "Ashby design engineering role"},
+		{Query: "golang Nagle algorithm network", Description: "HN Algolia Go networking thread"},
+		{Query: "mcp server golang tool protocol", Description: "GitHub Go MCP repository search"},
+		{Query: "牛客 实习 广州 后端", Description: "Nowcoder Chinese internship listing"},
+		{Query: "Cloudflare workers distributed storage remote", Description: "Cross-source distributed storage query"},
 	}
 	return docs, queries
 }
