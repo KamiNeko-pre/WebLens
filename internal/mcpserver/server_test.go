@@ -37,6 +37,14 @@ func (b stubBackend) ListSources(context.Context, ListSourcesInput) (ListSources
 			CachedRecords:       12,
 			FreshCacheAvailable: true,
 			LastVerifiedAt:      &now,
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"tag"},
+				"properties": map[string]any{
+					"tag":  map[string]any{"type": "string"},
+					"city": map[string]any{"type": "string"},
+				},
+			},
 			OutputSchema: map[string]any{"fields": []any{
 				map[string]any{"name": "tag_name", "type": "string"},
 				map[string]any{"name": "published_at", "type": "string"},
@@ -90,7 +98,8 @@ func (stubBackend) SearchEvidence(ctx context.Context, in SearchEvidenceInput) (
 
 func TestMCPV2SixToolsContractAndRecovery(t *testing.T) {
 	var listCalls atomic.Int32
-	server := httptest.NewServer(NewHandler(stubBackend{listCalls: &listCalls}, ""))
+	tracer := NewTraceStore(64)
+	server := httptest.NewServer(NewHandlerWithTracer(stubBackend{listCalls: &listCalls}, "", tracer))
 	defer server.Close()
 
 	ctx := t.Context()
@@ -101,10 +110,10 @@ func TestMCPV2SixToolsContractAndRecovery(t *testing.T) {
 	}
 	defer session.Close()
 
-	// Handshake Instructions must embed live catalog concisely (< 1.5 KiB) so agents skip gorelay_list_sources.
+	// Handshake Instructions must embed live catalog concisely (< 1.5 KiB) with kind & params so agents skip gorelay_list_sources.
 	initRes := session.InitializeResult()
-	if initRes == nil || !strings.Contains(initRes.Instructions, "github_go_releases") || !strings.Contains(initRes.Instructions, "12 rows") || !strings.Contains(initRes.Instructions, "fields=[tag_name:str,published_at:str,downloads:int]") {
-		t.Fatalf("expected live catalog with typed fields in initialize instructions, got: %v", initRes)
+	if initRes == nil || !strings.Contains(initRes.Instructions, "github_go_releases") || !strings.Contains(initRes.Instructions, "data, http_api, 12 rows") || !strings.Contains(initRes.Instructions, "params=[city?,tag*]") || !strings.Contains(initRes.Instructions, "fields=[tag_name:str,published_at:str,downloads:int]") || !strings.Contains(initRes.Instructions, `kind="discovery"`) {
+		t.Fatalf("expected live catalog with kind, params, and typed fields in initialize instructions, got: %v", initRes)
 	}
 	if len(initRes.Instructions) > 1536 {
 		t.Fatalf("server instructions bloated to %d bytes (must stay ultra-concise < 1.5 KiB)", len(initRes.Instructions))
@@ -236,5 +245,29 @@ func TestMCPV2SixToolsContractAndRecovery(t *testing.T) {
 	// Non-initialize MCP calls (tools/list + tools/call) must reuse singleton server without invoking ListSources again.
 	if listCalls.Load() != callsAfterResource {
 		t.Fatalf("non-initialize MCP calls unnecessarily rebuilt live catalog: before=%d after=%d", callsAfterResource, listCalls.Load())
+	}
+	// Built-in TraceStore must capture every tools/call RPC with structured error_code, trace_id, and job_id telemetry.
+	sum := tracer.Summary()
+	if sum.TotalCalls != 5 || sum.ErrorCalls != 1 || sum.CacheHits != 1 || sum.ByErrorCode["INVALID_ARGUMENTS"] != 1 {
+		t.Fatalf("unexpected MCP trace summary: %+v", sum)
+	}
+	entries := tracer.Snapshot(10)
+	if len(entries) != 5 {
+		t.Fatalf("expected 5 trace entries, got %d", len(entries))
+	}
+	var seenJobID uint64
+	for _, entry := range entries {
+		if entry.TraceID == "" {
+			t.Fatalf("missing trace_id on entry: %+v", entry)
+		}
+		if entry.Tool == "gorelay_deploy_and_run" && !entry.IsError && entry.JobID == 101 {
+			seenJobID = entry.JobID
+		}
+	}
+	if seenJobID != 101 {
+		t.Fatalf("expected deploy_and_run trace entry to capture job_id=101, got entries=%+v", entries)
+	}
+	if matched := tracer.FindByTraceID(entries[0].TraceID); len(matched) == 0 {
+		t.Fatalf("FindByTraceID returned empty for valid trace_id %q", entries[0].TraceID)
 	}
 }

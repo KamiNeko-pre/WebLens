@@ -81,6 +81,7 @@ func run(ctx context.Context) error {
 
 	snapDir := strings.TrimSpace(os.Getenv("GORELAY_SNAPSHOT_DIR"))
 	pipeStore := pipeline.NewStore(repository.DB, snapDir)
+	defer repository.FlushTaskEvents()
 	defer pipeStore.WaitSnapshots()
 	connSvc, err := connector.NewService(repository.DB, safeClient, pipeStore, connector.ServiceConfig{
 		RunnerURL:         strings.TrimSpace(os.Getenv("GORELAY_RUNNER_URL")),

@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"gorelay/internal/contract"
 )
 
 type Backend interface {
@@ -120,17 +122,57 @@ func register[In, Out any](server *mcp.Server, name, description string, readOnl
 	})
 }
 
-const serverInstructions = `GoRelay extracts structured web data into cached tables (never returns raw pages). Call independent tools concurrently.
+const serverInstructions = `GoRelay discovers, extracts, and caches structured data from vertical sites and search APIs (never returns raw pages). Call independent tools concurrently.
 
 Routing:
-- Target in "Active connectors" below -> call gorelay_run_connector (instant 1h cache hit, 0 HTTP). Skip gorelay_list_sources.
+- Unknown vertical target or site search -> run or deploy a kind="discovery" connector with params to resolve candidate items/URLs first.
+- Target in "Active connectors" below -> call gorelay_run_connector (instant 1h cache hit per param set, 0 HTTP). Pass params=[...] when declared. Skip gorelay_list_sources.
 - Known API or HTML target -> call gorelay_deploy_and_run directly (skip gorelay_probe_source).
-- Unknown layout, dynamic SPA, or robots/SSRF check -> call gorelay_probe_source.
+- Unknown layout or robots/SSRF check -> call gorelay_probe_source.
 - Call gorelay_search_evidence ONLY if needed text is absent from structured fields (per-page SHA-256 hashes are already in data.snapshot_refs, indexed by row._snapshot_idx when >1 page).
 
 Contracts:
 - data.total and view matched always return full counts regardless of limit; pure group_by/extract_urls views omit rows and run over full untruncated values (extract_urls also returns markdown url_labels).
 - target_url on gorelay_run_connector is isolated and read-only (never alters or degrades the stored connector; safe in parallel with cached reads).`
+
+func extractInputParamSpecs(schema any) []string {
+	m, ok := schema.(map[string]any)
+	if !ok {
+		return nil
+	}
+	props, ok := m["properties"].(map[string]any)
+	if !ok || len(props) == 0 {
+		return nil
+	}
+	reqSet := make(map[string]bool)
+	if reqRaw, ok := m["required"].([]any); ok {
+		for _, item := range reqRaw {
+			if name, ok := item.(string); ok {
+				reqSet[name] = true
+			}
+		}
+	} else if reqStrs, ok := m["required"].([]string); ok {
+		for _, name := range reqStrs {
+			reqSet[name] = true
+		}
+	}
+	names := make([]string, 0, len(props))
+	for name := range props {
+		if strings.TrimSpace(name) != "" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	specs := make([]string, 0, len(names))
+	for _, name := range names {
+		if reqSet[name] {
+			specs = append(specs, name+"*")
+		} else {
+			specs = append(specs, name+"?")
+		}
+	}
+	return specs
+}
 
 func extractOutputFieldSpecs(schema any) []string {
 	m, ok := schema.(map[string]any)
@@ -171,7 +213,7 @@ func extractOutputFieldSpecs(schema any) []string {
 }
 
 func buildLiveInstructions(ctx context.Context, backend Backend) string {
-	if backend == nil {
+	if backend == nil || isCatalogHintsDisabled(ctx) {
 		return serverInstructions
 	}
 	if ctx == nil {
@@ -190,18 +232,33 @@ func buildLiveInstructions(ctx context.Context, backend Backend) string {
 		return b.String()
 	}
 	fmt.Fprintf(&b, "\n\nActive connectors (%d of %d):", len(page.Connectors), page.Total)
-	for _, c := range page.Connectors {
+	const maxInstructionsBytes = 1480
+	for i, c := range page.Connectors {
+		kind := c.Kind
+		if kind == "" {
+			kind = "data"
+		}
 		freshStr := "stale"
 		if c.FreshCacheAvailable {
 			freshStr = "fresh"
+		}
+		params := extractInputParamSpecs(c.InputSchema)
+		paramStr := ""
+		if len(params) > 0 {
+			paramStr = " params=[" + strings.Join(params, ",") + "]"
 		}
 		fields := extractOutputFieldSpecs(c.OutputSchema)
 		fieldStr := ""
 		if len(fields) > 0 {
 			fieldStr = " fields=[" + strings.Join(fields, ",") + "]"
 		}
-		fmt.Fprintf(&b, "\n- %s [%s, %d rows, %s]%s url=%s",
-			c.SourceID, c.Executor, c.CachedRecords, freshStr, fieldStr, c.URLPattern)
+		line := fmt.Sprintf("\n- %s [%s, %s, %d rows, %s]%s%s url=%s",
+			c.SourceID, kind, c.Executor, c.CachedRecords, freshStr, paramStr, fieldStr, c.URLPattern)
+		if b.Len()+len(line)+24 > maxInstructionsBytes && i > 0 {
+			fmt.Fprintf(&b, "\n- ... (+%d more)", len(page.Connectors)-i)
+			break
+		}
+		b.WriteString(line)
 	}
 	return b.String()
 }
@@ -211,10 +268,10 @@ func NewServer(backend Backend) *mcp.Server {
 }
 
 func NewServerWithContext(ctx context.Context, backend Backend) *mcp.Server {
-	return newServerWithInstructions(backend, buildLiveInstructions(ctx, backend), nil)
+	return newServerWithInstructions(backend, buildLiveInstructions(ctx, backend), nil, nil)
 }
 
-func newServerWithInstructions(backend Backend, instructions string, schemaCache *mcp.SchemaCache) *mcp.Server {
+func newServerWithInstructions(backend Backend, instructions string, schemaCache *mcp.SchemaCache, tracer *TraceStore) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "gorelay", Version: "2.0.0"}, &mcp.ServerOptions{
 		Instructions: instructions,
 		SchemaCache:  schemaCache,
@@ -251,29 +308,68 @@ func newServerWithInstructions(backend Backend, instructions string, schemaCache
 
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			started := time.Now()
 			result, err := next(ctx, method, req)
 			call, isCall := req.(*mcp.CallToolRequest)
 			toolResult, isResult := result.(*mcp.CallToolResult)
-			if method != "tools/call" || !isCall || !isResult || !toolResult.IsError || toolResult.StructuredContent != nil {
-				return result, err
-			}
-			var messages []string
-			for _, content := range toolResult.Content {
-				if text, ok := content.(*mcp.TextContent); ok {
-					messages = append(messages, text.Text)
+			if method == "tools/call" && isCall && isResult && toolResult.IsError && toolResult.StructuredContent == nil {
+				var messages []string
+				for _, content := range toolResult.Content {
+					if text, ok := content.(*mcp.TextContent); ok {
+						messages = append(messages, text.Text)
+					}
 				}
+				body := ToolReply[any]{
+					SchemaVersion: ContractVersion,
+					Error:         failure(fmt.Errorf("%s", strings.Join(messages, "\n")), call.Params.Name, "INVALID_ARGUMENTS"),
+				}
+				encoded, encodeErr := json.Marshal(body)
+				if encodeErr != nil {
+					return nil, encodeErr
+				}
+				toolResult.StructuredContent = body
+				toolResult.Content = []mcp.Content{&mcp.TextContent{Text: string(encoded)}}
 			}
-			body := ToolReply[any]{
-				SchemaVersion: ContractVersion,
-				Error:         failure(fmt.Errorf("%s", strings.Join(messages, "\n")), call.Params.Name, "INVALID_ARGUMENTS"),
+			if tracer != nil && method == "tools/call" && isCall {
+				var argsRaw, replyRaw []byte
+				if call.Params != nil && len(call.Params.Arguments) > 0 {
+					argsRaw = call.Params.Arguments
+				}
+				isErr := err != nil
+				if isResult {
+					if toolResult.IsError {
+						isErr = true
+					}
+					if len(toolResult.Content) > 0 {
+						if txt, ok := toolResult.Content[0].(*mcp.TextContent); ok {
+							replyRaw = []byte(txt.Text)
+						}
+					} else if toolResult.StructuredContent != nil {
+						replyRaw, _ = json.Marshal(toolResult.StructuredContent)
+					}
+				}
+				srcID, jobID, hitType, status, errCode, truncated := extractTraceMetadata(argsRaw, replyRaw)
+				if isErr && errCode == "" && err != nil {
+					errCode = "RPC_ERROR"
+				}
+				ctxWithTrace, traceID := contract.EnsureTraceID(ctx)
+				_ = ctxWithTrace
+				tracer.Record(MCPTraceEntry{
+					TraceID:       traceID,
+					Tool:          call.Params.Name,
+					SourceID:      srcID,
+					JobID:         jobID,
+					HitType:       hitType,
+					Status:        status,
+					IsError:       isErr,
+					ErrorCode:     errCode,
+					RequestBytes:  len(argsRaw),
+					ResponseBytes: len(replyRaw),
+					Truncated:     truncated,
+					LatencyMS:     time.Since(started).Milliseconds(),
+				})
 			}
-			encoded, encodeErr := json.Marshal(body)
-			if encodeErr != nil {
-				return nil, encodeErr
-			}
-			toolResult.StructuredContent = body
-			toolResult.Content = []mcp.Content{&mcp.TextContent{Text: string(encoded)}}
-			return toolResult, err
+			return result, err
 		}
 	})
 	return server
@@ -324,12 +420,16 @@ func isInitializeRequest(r *http.Request) bool {
 }
 
 func NewHandler(backend Backend, publicBaseURL string) http.Handler {
+	return NewHandlerWithTracer(backend, publicBaseURL, nil)
+}
+
+func NewHandlerWithTracer(backend Backend, publicBaseURL string, tracer *TraceStore) http.Handler {
 	schemaCache := mcp.NewSchemaCache()
-	baseServer := newServerWithInstructions(backend, serverInstructions, schemaCache)
+	baseServer := newServerWithInstructions(backend, serverInstructions, schemaCache, tracer)
 	transport := mcp.NewStreamableHTTPHandler(
 		func(r *http.Request) *mcp.Server {
 			if isInit, _ := r.Context().Value(requestIsInitKey{}).(bool); isInit {
-				return newServerWithInstructions(backend, buildLiveInstructions(r.Context(), backend), schemaCache)
+				return newServerWithInstructions(backend, buildLiveInstructions(r.Context(), backend), schemaCache, tracer)
 			}
 			return baseServer
 		},
@@ -345,8 +445,14 @@ func NewHandler(backend Backend, publicBaseURL string) http.Handler {
 			}
 			base = scheme + "://" + r.Host
 		}
+		traceID := contract.ExtractTraceIDFromHeaders(r.Header)
+		if traceID == "" {
+			traceID = contract.RandomToken()
+		}
+		w.Header().Set(contract.TraceIDHeader, traceID)
 		isInit := isInitializeRequest(r)
-		ctx := context.WithValue(r.Context(), requestBaseURLKey{}, base)
+		ctx := contract.WithTraceID(r.Context(), traceID)
+		ctx = context.WithValue(ctx, requestBaseURLKey{}, base)
 		ctx = context.WithValue(ctx, requestIsInitKey{}, isInit)
 		protected.ServeHTTP(w, r.WithContext(ctx))
 	})

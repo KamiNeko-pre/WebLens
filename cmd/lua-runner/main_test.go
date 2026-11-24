@@ -36,10 +36,14 @@ func TestRunnerHTTPAuthAndHostBudgetCaps(t *testing.T) {
 	payload, _ := json.Marshal(programrunner.Request{Program: engine.ProgramRequest{Code: "x"}, Limits: engine.ProgramLimits{MaxRequests: 999, MaxBytes: 9999, MaxItems: 999}})
 	req = httptest.NewRequest("POST", "/execute", bytes.NewReader(payload))
 	req.Header.Set("Authorization", "Bearer key")
+	req.Header.Set("X-Trace-Id", "4bf92f3577b34da6a3ce929d0e0e4736")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != 200 || !called {
 		t.Fatalf("execute failed: %d %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("X-Trace-Id") != "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Fatalf("expected X-Trace-Id echoed back, got %q", w.Header().Get("X-Trace-Id"))
 	}
 }
 

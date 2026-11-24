@@ -266,6 +266,10 @@ func runnerHandler(token string, limits engine.ProgramLimits, execute func(conte
 		}
 		in.Limits = capLimits(in.Limits, limits)
 		in.SnapshotReferences = r.Header.Get(programrunner.SnapshotReferencesHeader) == "1"
+		traceID := contract.ExtractTraceIDFromHeaders(r.Header)
+		if traceID != "" {
+			w.Header().Set(contract.TraceIDHeader, traceID)
+		}
 		if batch := r.Header.Get(programrunner.SnapshotBatchHeader); batch != "" {
 			batchesMu.RLock()
 			snapshots := batches[batch]
@@ -277,9 +281,13 @@ func runnerHandler(token string, limits engine.ProgramLimits, execute func(conte
 			}
 			in.Snapshots = snapshots
 		}
+		started := time.Now()
 		out, err := execute(r.Context(), in)
 		if err != nil {
 			out.Error = classifyError(err)
+		}
+		if traceID != "" {
+			log.Printf("lua-runner execute trace_id=%s url=%s elapsed_ms=%d has_err=%v", traceID, in.Program.TargetURL, time.Since(started).Milliseconds(), out.Error != nil)
 		}
 		if out.Error != nil {
 			w.WriteHeader(422)
