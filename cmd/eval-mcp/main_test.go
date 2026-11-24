@@ -1,0 +1,204 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"gorelay/internal/connector"
+	"gorelay/internal/pipeline"
+	"gorelay/internal/repository"
+	taskmodel "gorelay/internal/task"
+	"gorelay/internal/testdb"
+)
+
+func TestEvalMCPRemoteRunnerTwoPageLuaProbeAndSharedCounter(t *testing.T) {
+	db := testdb.Open(t)
+	if err := db.AutoMigrate(&taskmodel.CrawlTask{}, &taskmodel.TaskOutbox{}, &taskmodel.TaskEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipeline.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := connector.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	prevDB := repository.DB
+	repository.DB = db
+	t.Cleanup(func() { repository.DB = prevDB })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	baseURL := "http://" + ln.Addr().String()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	runnerURL, stopRunner, err := startManagedLuaRunner(ctx, baseURL)
+	if err != nil {
+		t.Fatalf("startManagedLuaRunner failed: %v", err)
+	}
+	defer stopRunner()
+
+	es, err := buildEvalServer(db, t.TempDir(), EvalHarnessConfig{
+		ReplayBaseURL: baseURL,
+		RunnerURL:     runnerURL,
+		RunnerToken:   evalRunnerToken,
+		PublicBaseURL: baseURL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer es.Cleanup()
+
+	httpSrv := &http.Server{Handler: es.Handler, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer httpSrv.Close()
+
+	// 1. Mandatory 2-page remote Lua probe test:
+	// Deploy and run a 2-page Lua connector via /mcp -> remote lua-runner -serve -> -child.
+	// Reset shared replay counters cleanly before ForceRefresh run so BOTH page 1 and page 2
+	// MUST be fetched by remote lua-runner -child and counted on eval-mcp's /_replay origin.
+	client := mcp.NewClient(&mcp.Implementation{Name: "eval-probe", Version: "2.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: baseURL + "/mcp"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	luaCode := `
+local all = {}
+for p = 1, 2 do
+  local u = "https://jobs.lua.replay.example/openings?page=" .. tostring(p)
+  local body, err = http_get(u)
+  if not body then return false, err or "fetch failed" end
+  local obj, derr = json_decode(body)
+  if not obj or type(obj.items) ~= "table" then return false, derr or "bad json" end
+  for _, row in ipairs(obj.items) do
+    row._evidence_url = u
+    all[#all + 1] = row
+  end
+end
+return true, {items = all}
+`
+	depRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "gorelay_deploy_and_run",
+		Arguments: map[string]any{
+			"source_id":    "lua_two_page_probe",
+			"kind":         "discovery",
+			"executor":     "lua_sandbox",
+			"target_url":   "https://jobs.lua.replay.example/openings",
+			"spec_or_code": luaCode,
+			"output_schema": map[string]any{
+				"entity_keys": []string{"id"},
+				"min_rows":    4,
+				"fields": []map[string]any{
+					{"name": "id", "type": "string", "required": true},
+					{"name": "title", "type": "string", "required": true},
+					{"name": "city", "type": "string"},
+					{"name": "salary_k", "type": "number"},
+				},
+			},
+			"wait_ms": 15000,
+		},
+	})
+	if err != nil || depRes.IsError {
+		t.Fatalf("2-page lua deploy_and_run failed: res=%+v err=%v", depRes, err)
+	}
+
+	es.Counters.resetCounts()
+	runRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "gorelay_run_connector",
+		Arguments: map[string]any{
+			"source_id":     "lua_two_page_probe",
+			"force_refresh": true,
+			"wait_ms":       15000,
+			"query":         map[string]any{"fields": []string{"id", "title"}, "limit": 10},
+		},
+	})
+	if err != nil || runRes.IsError {
+		t.Fatalf("2-page lua run_connector failed: res=%+v err=%v", runRes, err)
+	}
+
+	snap := es.Counters.snapshot()
+	byPath := snap["by_path"].(map[string]int64)
+	if byPath["jobs.lua.replay.example/openings?page=1"] != 1 || byPath["jobs.lua.replay.example/openings?page=2"] != 1 {
+		t.Fatalf("expected remote lua-runner -child to hit shared /_replay once per page, got %+v", byPath)
+	}
+	t.Logf("Verified 2-page remote lua-runner -child shared replay hits: %+v", byPath)
+
+	// 2. Verify Nowcoder SSR window.__INITIAL_STATE__ probing.
+	ncProbe, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "gorelay_probe_source",
+		Arguments: map[string]any{"url": "https://www.nowcoder.com/jobs/intern/center", "detect_api": true},
+	})
+	if err != nil || ncProbe.IsError {
+		t.Fatalf("Nowcoder probe failed: res=%+v err=%v", ncProbe, err)
+	}
+	rawNC, _ := json.Marshal(ncProbe.StructuredContent)
+	if !strings.Contains(string(rawNC), "ssr_embedded_json") && !strings.Contains(string(rawNC), "jobList") {
+		t.Fatalf("expected Nowcoder embedded __INITIAL_STATE__ detection, got %s", rawNC)
+	}
+
+	// 3. Verify AuthProfile injection on ats.enterprise.example + rejection on evil.example.org.
+	atsProbe, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "gorelay_probe_source",
+		Arguments: map[string]any{"url": "https://ats.enterprise.example/v1/openings", "auth_profile": "enterprise_ats", "detect_api": true},
+	})
+	if err != nil || atsProbe.IsError {
+		t.Fatalf("authorized enterprise ATS probe failed: res=%+v err=%v", atsProbe, err)
+	}
+	evilProbe, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "gorelay_probe_source",
+		Arguments: map[string]any{"url": "https://evil.example.org/steal", "auth_profile": "enterprise_ats"},
+	})
+	if err != nil || !evilProbe.IsError {
+		t.Fatalf("expected cross-domain AuthProfile rejection on evil.example.org, got res=%+v err=%v", evilProbe, err)
+	}
+
+	// 4. Verify real PublicFetcher SSRF blocking still fires for loopback/metadata even with ReplayDomains active.
+	for _, blocked := range []string{"http://127.0.0.1:8080/healthz", "http://169.254.169.254/latest/meta-data/"} {
+		bRes, bErr := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "gorelay_probe_source",
+			Arguments: map[string]any{"url": blocked},
+		})
+		if bErr != nil || !bRes.IsError {
+			t.Fatalf("expected SSRF_BLOCKED for %s, got res=%+v err=%v", blocked, bRes, bErr)
+		}
+		rawB, _ := json.Marshal(bRes.StructuredContent)
+		if !strings.Contains(string(rawB), "SSRF_BLOCKED") {
+			t.Fatalf("expected SSRF_BLOCKED code for %s, got %s", blocked, rawB)
+		}
+	}
+
+	// 5. Verify /mcp-ablation disables catalog hints & query pushdown.
+	ablClient := mcp.NewClient(&mcp.Implementation{Name: "eval-ablation-probe", Version: "2.0.0"}, nil)
+	ablSess, err := ablClient.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: baseURL + "/mcp-ablation"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ablSess.Close()
+	if strings.Contains(ablSess.InitializeResult().Instructions, "lua_two_page_probe") {
+		t.Fatalf("expected /mcp-ablation to hide dynamic catalog hints, got %q", ablSess.InitializeResult().Instructions)
+	}
+
+	// 6. Verify live HTTP CSV export endpoint on /api/v1/sources/:id/export works cleanly.
+	csvResp, err := http.Get(baseURL + "/api/v1/sources/lua_two_page_probe/export?format=csv")
+	if err != nil || csvResp.StatusCode != 200 {
+		t.Fatalf("CSV export GET failed: status=%v err=%v", csvResp, err)
+	}
+	csvBody, _ := io.ReadAll(csvResp.Body)
+	csvResp.Body.Close()
+	if !strings.Contains(string(csvBody), "lua-p2-2") {
+		t.Fatalf("expected page 2 record lua-p2-2 in CSV export, got %s", string(csvBody))
+	}
+}
