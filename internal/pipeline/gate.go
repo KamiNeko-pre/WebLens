@@ -8,6 +8,25 @@ import (
 	"gorelay/internal/contract"
 )
 
+// RowSatisfiesSchema reports whether row satisfies every required field in schema.
+func RowSatisfiesSchema(row map[string]any, schema contract.OutputSchema) bool {
+	_, ok := firstSchemaViolation(row, schema)
+	return ok
+}
+
+func firstSchemaViolation(row map[string]any, schema contract.OutputSchema) (string, bool) {
+	for _, field := range schema.Fields {
+		if !field.Required {
+			continue
+		}
+		val, exists := row[field.Name]
+		if !exists || !contract.FieldMatches(val, field.Type) {
+			return fmt.Sprintf("required field %q missing or incompatible with type %s", field.Name, field.Type), false
+		}
+	}
+	return "", true
+}
+
 // CheckSilentDrift runs inline quality & schema validation before committing to
 // source_records so broken layouts or soft-200 blocks never overwrite valid data.
 func CheckSilentDrift(rows []map[string]any, schema contract.OutputSchema, evidence []acquisition.Response, allowEmpty bool) *DriftDiagnosis {
@@ -38,18 +57,11 @@ func CheckSilentDrift(rows []map[string]any, schema contract.OutputSchema, evide
 	var firstBrokenRow map[string]any
 	var firstReason string
 	for _, row := range rows {
-		for _, field := range schema.Fields {
-			if !field.Required {
-				continue
-			}
-			val, exists := row[field.Name]
-			if !exists || !contract.FieldMatches(val, field.Type) {
-				failed++
-				if firstBrokenRow == nil {
-					firstBrokenRow = row
-					firstReason = fmt.Sprintf("required field %q missing or incompatible with type %s", field.Name, field.Type)
-				}
-				break
+		if reason, ok := firstSchemaViolation(row, schema); !ok {
+			failed++
+			if firstBrokenRow == nil {
+				firstBrokenRow = row
+				firstReason = reason
 			}
 		}
 	}

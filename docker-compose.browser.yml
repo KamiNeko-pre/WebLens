@@ -1,0 +1,66 @@
+services:
+  app:
+    environment:
+      GORELAY_BROWSER_SOCKET: /run/gorelay-browser/render.sock
+    depends_on:
+      browser-sidecar: {condition: service_healthy}
+    volumes:
+      - type: volume
+        source: browser-socket
+        target: /run/gorelay-browser
+        read_only: true
+        volume: {nocopy: true}
+
+  browser-sidecar:
+    build: ./browser-sidecar
+    depends_on:
+      egress-proxy: {condition: service_healthy}
+    networks: [browser_isolated]
+    volumes:
+      - browser-socket:/run/gorelay-browser
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./browser-sidecar/seccomp.json
+    init: true
+    mem_limit: 768m
+    pids_limit: 192
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:http').get({socketPath:'/run/gorelay-browser/render.sock',path:'/healthz'},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  egress-proxy:
+    image: gorelay:${GORELAY_IMAGE_TAG:-local}
+    build:
+      context: .
+      target: runtime
+    command: ["/app/gorelay", "--browser-egress"]
+    environment:
+      GORELAY_ACQUISITION_PROXY: ${GORELAY_ACQUISITION_PROXY:-}
+    networks: [browser_isolated, browser_egress]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    mem_limit: 128m
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 3128"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  browser-socket:
+
+networks:
+  browser_isolated:
+    internal: true
+  browser_egress:

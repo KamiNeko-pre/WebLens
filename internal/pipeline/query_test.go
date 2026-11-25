@@ -2,6 +2,8 @@ package pipeline
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,166 @@ import (
 	"gorelay/internal/contract"
 	"gorelay/internal/testdb"
 )
+
+func TestCaptureIndexTakeoverFencesPreviousWorkerDB(t *testing.T) {
+	ctx := t.Context()
+	db := testdb.Open(t)
+	dir := t.TempDir()
+	workerA, workerB := NewStore(db, dir), NewStore(db, dir)
+	// Recreate the previous composite-key table to exercise its in-place upgrade.
+	if err := db.Exec(`CREATE TABLE content_blobs (
+		auth_profile_id VARCHAR(64) NOT NULL, content_sha256 VARCHAR(64) NOT NULL,
+		object_key LONGTEXT NOT NULL, byte_size BIGINT NOT NULL,
+		PRIMARY KEY (auth_profile_id, content_sha256)
+	)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&CaptureEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	const raw = `<html><nav>menu only</nav><main><h1>交接证据</h1><p>Worker B publishes the result.</p></main></html>`
+	event, legacy := prepareCapture("https://example.com/report", "", HTTPCaptureMode, acquisition.Response{
+		Body: raw, Receipt: acquisition.Receipt{Headers: map[string]string{"content-type": "text/html"}},
+	})
+	if err := workerA.captureBlobStore().Put(ctx, legacy.ObjectKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO content_blobs(auth_profile_id, content_sha256, object_key, byte_size) VALUES (?, ?, ?, ?)",
+		legacy.AuthProfileID, legacy.ContentSHA256, legacy.ObjectKey, legacy.ByteSize).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&event).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := workerA.claimCaptureIndex(ctx, 1)
+	if err != nil || len(first) != 1 || first[0].ID == 0 || first[0].IndexToken == "" || first[0].ContentType != "text/html" {
+		t.Fatalf("worker A claim did not preserve the blob: %+v err=%v", first, err)
+	}
+	claim := first[0]
+	var current captureBlob
+	if err := db.First(&current, claim.ID).Error; err != nil || current.IndexLeaseUntil == nil || time.Until(*current.IndexLeaseUntil) < 55*time.Second {
+		t.Fatalf("missing 60-second lease: %+v err=%v", current, err)
+	}
+	if err := db.Model(&claim).UpdateColumn("index_lease_until", time.Now().UTC().Add(-time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if indexed, err := workerB.IndexPendingCaptures(ctx, 1); err != nil || indexed != 1 {
+		t.Fatalf("worker B did not take over and index: count=%d err=%v", indexed, err)
+	}
+	if err := workerA.completeCaptureIndex(ctx, claim, makeSnapshotChunks(claim.ID, "stale")); !errors.Is(err, errCaptureIndexClaimLost) {
+		t.Fatalf("stale completion was not fenced: %v", err)
+	}
+	if err := workerA.failCaptureIndex(ctx, claim); !errors.Is(err, errCaptureIndexClaimLost) {
+		t.Fatalf("stale failure was not fenced: %v", err)
+	}
+	if err := db.First(&current, claim.ID).Error; err != nil || current.IndexState != captureIndexDone || current.IndexAttempts != 2 || current.IndexedAt == nil {
+		t.Fatalf("unexpected final index state: %+v err=%v", current, err)
+	}
+	var chunks []snapshotChunk
+	if err := db.Where("blob_id = ?", claim.ID).Find(&chunks).Error; err != nil || len(chunks) != 1 ||
+		chunks[0].ExtractorVersion != captureExtractorVersion || chunks[0].Body != "# 交接证据\n\nWorker B publishes the result." {
+		t.Fatalf("unexpected chunks after takeover: %+v err=%v", chunks, err)
+	}
+	if body, err := workerA.ReadCaptureBody(ctx, event); err != nil || body != raw {
+		t.Fatalf("indexing changed the archived body: err=%v", err)
+	}
+	found, err := workerA.SearchCaptures(ctx, "", "交接证据", nil, 5)
+	if err != nil || len(found) != 1 || found[0].CaptureID != event.CaptureID {
+		t.Fatalf("indexed Chinese query failed: %+v err=%v", found, err)
+	}
+	private, err := workerA.SearchCaptures(ctx, "another-profile", "交接证据", nil, 5)
+	if err != nil || len(private) != 0 {
+		t.Fatalf("indexed query crossed auth profile: %+v err=%v", private, err)
+	}
+}
+
+func TestCaptureGCReclaimsOnlyUnpinnedObjectsDB(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	db := testdb.Open(t)
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(db, t.TempDir())
+	reader := NewStore(db, store.SnapshotDir)
+	if endpoint := os.Getenv("GORELAY_TEST_MINIO_ENDPOINT"); endpoint != "" {
+		reader.SnapshotDir = t.TempDir()
+		for _, instance := range []*Store{store, reader} {
+			var err error
+			instance.CaptureBlobs, err = NewMinIOBlobStore(ctx, endpoint, os.Getenv("GORELAY_TEST_MINIO_BUCKET"),
+				os.Getenv("GORELAY_TEST_MINIO_ACCESS_KEY"), os.Getenv("GORELAY_TEST_MINIO_SECRET_KEY"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Log("using two MinIO clients with independent local snapshot directories")
+	}
+	old := acquisition.Receipt{FetchedAt: time.Now().UTC().Add(-48 * time.Hour)}
+	save := func(path, body string) CaptureEvent {
+		t.Helper()
+		target := "https://example.com/" + path
+		resp := acquisition.Response{Body: body, Receipt: old}
+		event, err := store.SaveCapture(ctx, target, "", HTTPCaptureMode, time.Hour, resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if store.CaptureBlobs != nil {
+			var savedBlob captureBlob
+			if err := db.Where("auth_profile_id = ? AND content_sha256 = ?", "", event.ContentSHA256).Take(&savedBlob).Error; err == nil && savedBlob.ObjectKey != "" {
+				objKey := savedBlob.ObjectKey
+				t.Cleanup(func() {
+					cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+					defer stop()
+					if err := store.CaptureBlobs.Remove(cleanup, objKey); err != nil {
+						t.Errorf("remove test object: %v", err)
+					}
+				})
+			}
+		}
+		observed, err := reader.Capture(ctx, "", event.CaptureID)
+		if err != nil {
+			t.Fatalf("capture unavailable on reader immediately after write: %v", err)
+		}
+		if value, err := reader.ReadCaptureBody(ctx, observed); err != nil || value != body {
+			t.Fatalf("archived bytes unavailable on reader immediately after write: %v", err)
+		}
+		return event
+	}
+	unpinnedBody, pinnedBody := "collect me "+rand.Text(), "keep me "+rand.Text()
+	unpinned, pinned := save("unpinned", unpinnedBody), save("pinned", pinnedBody)
+	if err := db.Create(&JobRecordHit{JobID: 1, RecordID: 1, SnapshotRef: pinned.CaptureID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CollectCaptures(ctx, 24*time.Hour, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	var blob captureBlob
+	if err := db.Where("content_sha256 = ?", unpinned.ContentSHA256).Take(&blob).Error; err != nil || blob.UnreferencedAt == nil {
+		t.Fatalf("missing grace-period mark: %+v err=%v", blob, err)
+	}
+	if value, err := reader.readCaptureBlob(ctx, blob); err != nil || value != unpinnedBody {
+		t.Fatalf("object lost during grace period: %v", err)
+	}
+	if err := db.Model(&blob).Update("unreferenced_at", old.FetchedAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CollectCaptures(ctx, 24*time.Hour, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.readCaptureBlob(ctx, blob); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unreferenced object still exists: %v", err)
+	}
+	if _, err := reader.Capture(ctx, "", pinned.CaptureID); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := reader.ReadCaptureBody(ctx, pinned); err != nil || body != pinnedBody {
+		t.Fatalf("job-pinned evidence lost: body=%q err=%v", body, err)
+	}
+}
 
 func TestRecordQueryFilterSortGroupExtractURLsAndExport(t *testing.T) {
 	rows := []SourceRecord{

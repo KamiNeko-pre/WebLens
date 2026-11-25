@@ -13,12 +13,13 @@ import (
 )
 
 type ProgramRequest struct {
-	Code              string                `json:"code"`
-	TargetURL         string                `json:"target_url,omitempty"`
-	Params            map[string]any        `json:"params,omitempty"`
-	AllowPartialItems bool                  `json:"allow_partial_items,omitempty"`
-	ProbeMode         bool                  `json:"probe_mode,omitempty"`
-	SavedResponse     *acquisition.Response `json:"saved_response,omitempty"`
+	Code                string                `json:"code"`
+	TargetURL           string                `json:"target_url,omitempty"`
+	Params              map[string]any        `json:"params,omitempty"`
+	AllowPartialItems   bool                  `json:"allow_partial_items,omitempty"`
+	ProbeMode           bool                  `json:"probe_mode,omitempty"`
+	SavedResponse       *acquisition.Response `json:"saved_response,omitempty"`
+	StopAfterCheckpoint bool                  `json:"stop_after_checkpoint,omitempty"`
 }
 type ProgramLimits struct {
 	Timeout        time.Duration `json:"timeout_ns,omitempty"`
@@ -33,8 +34,8 @@ func DefaultProgramLimits() ProgramLimits {
 }
 
 type ProgramResult struct {
-	ExecutionObservations []DOMObservation       `json:"execution_observations,omitempty"`
-	ExecutionDiagnostics  []DOMDiagnostic        `json:"execution_diagnostics,omitempty"`
+	ExecutionObservations []DOMObservation                `json:"execution_observations,omitempty"`
+	ExecutionDiagnostics  []DOMDiagnostic                 `json:"execution_diagnostics,omitempty"`
 	PrintLogs             []string                        `json:"print_logs,omitempty"`
 	HTTPUsageKnown        bool                            `json:"http_usage_known,omitempty"` // Set by the network owner, not Lua output.
 	Collection            map[string]any                  `json:"collection"`
@@ -43,7 +44,7 @@ type ProgramResult struct {
 	SourceEvidence        []acquisition.Response          `json:"source_evidence,omitempty"` // Trusted fetch output, never Lua-created proof.
 	CheckpointedItems     []map[string]any                `json:"checkpointed_items,omitempty"`
 	FinalCheckpoint       any                             `json:"final_checkpoint,omitempty"`
-	Stats                 acquisition.Stats               `json:"stats"`                     // logical calls/body bytes; network redirects are additionally tracked by PublicFetcher.
+	Stats                 acquisition.Stats               `json:"stats"` // logical calls/body bytes; network redirects are additionally tracked by PublicFetcher.
 	DurationMS            int64                           `json:"duration_ms"`
 }
 
@@ -116,12 +117,17 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	var trialCheckpointSaved bool
 	if limits.Timeout > 0 {
 		var deadlineCancel context.CancelFunc
 		ctx, deadlineCancel = context.WithTimeout(ctx, limits.Timeout)
 		defer deadlineCancel()
 	}
-	L := lua.NewState(lua.Options{SkipOpenLibs: true})
+	L := lua.NewState(lua.Options{
+		SkipOpenLibs:    true,
+		CallStackSize:   256,
+		RegistryMaxSize: 65536,
+	})
 	defer L.Close()
 	if err = openLuaSandboxLibraries(L); err != nil {
 		return result, err
@@ -443,6 +449,10 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 				}
 				result.CheckpointedItems = append(result.CheckpointedItems, row)
 			}
+			if in.StopAfterCheckpoint && ctx.Err() == nil {
+				trialCheckpointSaved = true
+				cancel()
+			}
 		}
 		L.Push(lua.LBool(true))
 		return 1
@@ -450,10 +460,16 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 	L.SetGlobal("checkpoint", cpTable)
 
 	if e = L.DoString(in.Code); e != nil {
+		if trialCheckpointSaved && parent.Err() == nil {
+			return result, nil
+		}
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
 		return result, fmt.Errorf("program execution: %w", e)
+	}
+	if trialCheckpointSaved && parent.Err() == nil {
+		return result, nil
 	}
 	if ctx.Err() != nil {
 		return result, ctx.Err()

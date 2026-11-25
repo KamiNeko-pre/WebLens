@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package luaprocess
 
 import (
 	"fmt"
@@ -132,3 +132,5 @@ func (g *windowsChildIsolation) Err() error {
 	}
 	return nil
 }
+
+func (g *windowsChildIsolation) Wait(cmd *exec.Cmd) error { return cmd.Wait() }

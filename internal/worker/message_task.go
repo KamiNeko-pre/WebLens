@@ -37,3 +37,19 @@ func loadCrawlTaskFromMessage(
 	}
 	return crawlTask, nil
 }
+
+func dispatchAttempt(message redis.XMessage) (uint32, error) {
+	raw, ok := message.Values["dispatch_attempt"]
+	if !ok {
+		return 1, nil
+	}
+	text, ok := raw.(string)
+	if !ok {
+		return 0, fmt.Errorf("message %q: dispatch_attempt must be a string", message.ID)
+	}
+	attempt, err := strconv.ParseUint(text, 10, 32)
+	if err != nil || attempt == 0 {
+		return 0, fmt.Errorf("message %q: dispatch_attempt must be positive", message.ID)
+	}
+	return uint32(attempt), nil
+}

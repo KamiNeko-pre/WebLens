@@ -4,10 +4,9 @@ import (
 	"errors"
 	"fmt"
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"go.uber.org/zap"
 	"gorelay/internal/config"
 	"gorelay/internal/logger"
-	taskmodel "gorelay/internal/task"
-	"go.uber.org/zap"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -27,23 +26,10 @@ func InitDB() error {
 	cfg := config.Get()
 	dsn := cfg.MySQL.DSN
 
-	if err := validateMySQLDSN(dsn); err != nil {
-		return fmt.Errorf("validate MySQL DSN: %w", err)
-	}
-	parsedDSN, err := mysqldriver.ParseDSN(dsn)
+	dsn, err := normalizeMySQLDSN(dsn)
 	if err != nil {
-		return fmt.Errorf("parse MySQL DSN: %w", err)
+		return fmt.Errorf("normalize MySQL DSN: %w", err)
 	}
-	if parsedDSN.Timeout == 0 {
-		parsedDSN.Timeout = 3 * time.Second
-	}
-	if parsedDSN.ReadTimeout == 0 {
-		parsedDSN.ReadTimeout = 10 * time.Second
-	}
-	if parsedDSN.WriteTimeout == 0 {
-		parsedDSN.WriteTimeout = 10 * time.Second
-	}
-	dsn = parsedDSN.FormatDSN()
 	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{TranslateError: true, Logger: databaseLogger(os.Stderr)})
 	if err != nil {
 		return fmt.Errorf("open MySQL connection: %w", err)
@@ -57,7 +43,7 @@ func InitDB() error {
 	sqlDB.SetMaxIdleConns(cfg.MySQL.MaxIdleConns)
 	sqlDB.SetMaxOpenConns(cfg.MySQL.MaxOpenConns)
 
-	if err := AutoMigrate(db, &taskmodel.CrawlTask{}, &taskmodel.TaskOutbox{}, &taskmodel.TaskEvent{}); err != nil {
+	if err := MigrateTasks(db); err != nil {
 		return fmt.Errorf("建表失败: %w", err)
 	}
 	DB = db
@@ -74,6 +60,30 @@ func validateMySQLDSN(dsn string) error {
 		return errors.New("mysql.dsn is required")
 	}
 	return nil
+}
+
+// normalizeMySQLDSN enforces UTC + parseTime so Go timestamps always align
+// with SQL UTC_TIMESTAMP(3) comparisons regardless of host timezone or loc=Local.
+func normalizeMySQLDSN(dsn string) (string, error) {
+	if err := validateMySQLDSN(dsn); err != nil {
+		return "", err
+	}
+	parsedDSN, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		return "", fmt.Errorf("parse MySQL DSN: %w", err)
+	}
+	parsedDSN.ParseTime = true
+	parsedDSN.Loc = time.UTC
+	if parsedDSN.Timeout == 0 {
+		parsedDSN.Timeout = 3 * time.Second
+	}
+	if parsedDSN.ReadTimeout == 0 {
+		parsedDSN.ReadTimeout = 10 * time.Second
+	}
+	if parsedDSN.WriteTimeout == 0 {
+		parsedDSN.WriteTimeout = 10 * time.Second
+	}
+	return parsedDSN.FormatDSN(), nil
 }
 func databaseLogger(output io.Writer) gormlogger.Interface {
 	return gormlogger.New(log.New(output, "", log.LstdFlags), gormlogger.Config{SlowThreshold: 200 * time.Millisecond, LogLevel: gormlogger.Warn, IgnoreRecordNotFoundError: true, ParameterizedQueries: true})

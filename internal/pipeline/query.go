@@ -11,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gorelay/internal/contract"
+	"gorm.io/gorm"
 )
 
 const maxQueryScanRows = 5000
@@ -44,9 +47,10 @@ type RecordQuery struct {
 	Where         []FilterCondition `json:"where,omitempty"`
 	OrderBy       string            `json:"order_by,omitempty"`
 	Limit         int               `json:"limit,omitempty"`
-	GroupBy       string            `json:"group_by,omitempty"`
-	GroupPrefix   int               `json:"group_prefix,omitempty"`
-	ExtractURLs   *URLExtractSpec   `json:"extract_urls,omitempty"`
+	GroupBy           string            `json:"group_by,omitempty"`
+	GroupPrefix       int               `json:"group_prefix,omitempty"`
+	ExtractURLs       *URLExtractSpec   `json:"extract_urls,omitempty"`
+	IncludeProvenance bool              `json:"include_provenance,omitempty"`
 }
 
 func (q *RecordQuery) IsEmpty() bool {
@@ -60,6 +64,7 @@ func (q *RecordQuery) IsEmpty() bool {
 		strings.TrimSpace(q.OrderBy) == "" &&
 		q.Limit <= 0 &&
 		strings.TrimSpace(q.GroupBy) == "" &&
+		!q.IncludeProvenance &&
 		(q.ExtractURLs == nil || strings.TrimSpace(q.ExtractURLs.Field) == "")
 }
 
@@ -198,6 +203,9 @@ func (s *Store) sourceLoadLock(sourceID string) *sync.Mutex {
 
 func (s *Store) loadDecodedRecords(ctx context.Context, sourceID string, jobID uint64, versionStamp string) ([]decodedRecord, int64, string, bool, error) {
 	useCache := sourceID != "" && versionStamp != ""
+	if _, limited := contract.CallerFromContext(ctx); limited && jobID == 0 {
+		useCache = false
+	}
 	cacheKey := sourceID
 	if jobID > 0 {
 		cacheKey = sourceID + "#" + strconv.FormatUint(jobID, 10)
@@ -588,41 +596,11 @@ func evalDecodedRecordQuery(
 		pageSize = DefaultMCPPageSize
 	}
 
-	compiledWhere := make(map[int]*regexp.Regexp)
-	for i, cond := range query.Where {
-		if cond.Op == "regex" {
-			re, err := regexp.Compile(stringifyValue(cond.Value))
-			if err != nil {
-				return DeliveredPage{}, nil, err
-			}
-			compiledWhere[i] = re
-		}
+	matched, err := filterRecordQuery(decoded, query)
+	if err != nil {
+		return DeliveredPage{}, nil, err
 	}
-
-	matched := make([]decodedRecord, 0, len(decoded))
-	for _, item := range decoded {
-		if matchAllConditions(item.obj, query.Where, compiledWhere) {
-			matched = append(matched, item)
-		}
-	}
-
-	var groups map[string]int
-	if gb := strings.TrimSpace(query.GroupBy); gb != "" {
-		groups = make(map[string]int)
-		for _, item := range matched {
-			key := stringifyValue(item.obj[gb])
-			if key == "" {
-				key = "(empty)"
-			}
-			if query.GroupPrefix > 0 {
-				runes := []rune(key)
-				if len(runes) > query.GroupPrefix {
-					key = string(runes[:query.GroupPrefix])
-				}
-			}
-			groups[key]++
-		}
-	}
+	groups := groupRecordQuery(matched, query)
 
 	var urlRegex *regexp.Regexp
 	if query.ExtractURLs != nil && query.ExtractURLs.Regex != "" {
@@ -659,26 +637,7 @@ func evalDecodedRecordQuery(
 		return page, nil, nil
 	}
 
-	if orderField, desc := parseOrderBy(query.OrderBy); orderField != "" {
-		sort.SliceStable(matched, func(i, j int) bool {
-			vi, oki := matched[i].obj[orderField]
-			vj, okj := matched[j].obj[orderField]
-			if !oki && !okj {
-				return false
-			}
-			if !oki {
-				return false
-			}
-			if !okj {
-				return true
-			}
-			cmp := compareValues(vi, vj)
-			if desc {
-				return cmp > 0
-			}
-			return cmp < 0
-		})
-	}
+	sortRecordQuery(matched, query)
 
 	offset := 0
 	if cursor != "" {
@@ -750,6 +709,148 @@ func evalDecodedRecordQuery(
 		page.Summary = fmt.Sprintf("Query returned %d of %d matched (%d total); pass cursor=%s or export_urls.", page.Returned, len(matched), total, page.NextCursor)
 	}
 	return page, snapIdxs, nil
+}
+
+func compileQueryRegexes(where []FilterCondition) (map[int]*regexp.Regexp, error) {
+	compiled := make(map[int]*regexp.Regexp)
+	for i, cond := range where {
+		if cond.Op == "regex" {
+			re, err := regexp.Compile(stringifyValue(cond.Value))
+			if err != nil {
+				return nil, err
+			}
+			compiled[i] = re
+		}
+	}
+	return compiled, nil
+}
+
+func (s *Store) streamScopedRecords(
+	ctx context.Context,
+	sourceID string,
+	jobID uint64,
+	afterID uint64,
+	batchSize, maxScan int,
+	fn func(batch []SourceRecord) (stop bool, err error),
+) (scanned int, hasMore bool, lastID uint64, notice string, unreconstruct bool, err error) {
+	scope, err := s.scopedRecordsQuery(ctx, sourceID, jobID)
+	if err != nil {
+		return 0, false, 0, "", false, err
+	}
+	if scope.Unreconstruct {
+		return 0, false, 0, scope.Notice, true, nil
+	}
+	if batchSize <= 0 {
+		batchSize = 1000
+	}
+	cursorID := afterID
+	for {
+		if err := ctx.Err(); err != nil {
+			return scanned, false, lastID, scope.Notice, false, err
+		}
+		fetchLimit := batchSize
+		if maxScan > 0 {
+			rem := maxScan - scanned
+			if rem <= 0 {
+				var probe []uint64
+				if pErr := scope.Query.Session(&gorm.Session{}).
+					Where("source_records.id > ?", cursorID).
+					Order("source_records.id ASC").Limit(1).
+					Pluck("source_records.id", &probe).Error; pErr != nil {
+					return scanned, false, lastID, scope.Notice, false, pErr
+				}
+				return scanned, len(probe) > 0, lastID, scope.Notice, false, nil
+			}
+			if rem < fetchLimit {
+				fetchLimit = rem + 1
+			}
+		}
+		var rows []SourceRecord
+		if qErr := scope.Query.Session(&gorm.Session{}).
+			Where("source_records.id > ?", cursorID).
+			Select(scope.SelectCols).
+			Order("source_records.id ASC").
+			Limit(fetchLimit).
+			Find(&rows).Error; qErr != nil {
+			return scanned, false, lastID, scope.Notice, false, qErr
+		}
+		if len(rows) == 0 {
+			return scanned, false, lastID, scope.Notice, false, nil
+		}
+		reachedEnd := len(rows) < fetchLimit
+		if maxScan > 0 && scanned+len(rows) > maxScan {
+			rows = rows[:maxScan-scanned]
+			hasMore = true
+		}
+		if len(rows) > 0 {
+			cursorID = rows[len(rows)-1].ID
+			lastID = cursorID
+			scanned += len(rows)
+			stop, cbErr := fn(rows)
+			if cbErr != nil {
+				return scanned, hasMore, lastID, scope.Notice, false, cbErr
+			}
+			if stop {
+				return scanned, hasMore, lastID, scope.Notice, false, nil
+			}
+		}
+		if hasMore || reachedEnd {
+			return scanned, hasMore, lastID, scope.Notice, false, nil
+		}
+	}
+}
+
+func filterRecordQuery(decoded []decodedRecord, query *RecordQuery) ([]decodedRecord, error) {
+	compiled, err := compileQueryRegexes(query.Where)
+	if err != nil {
+		return nil, err
+	}
+	matched := make([]decodedRecord, 0, len(decoded))
+	for _, item := range decoded {
+		if matchAllConditions(item.obj, query.Where, compiled) {
+			matched = append(matched, item)
+		}
+	}
+	return matched, nil
+}
+
+func groupRecordQuery(matched []decodedRecord, query *RecordQuery) map[string]int {
+	field := strings.TrimSpace(query.GroupBy)
+	if field == "" {
+		return nil
+	}
+	groups := make(map[string]int)
+	for _, item := range matched {
+		key := stringifyValue(item.obj[field])
+		if key == "" {
+			key = "(empty)"
+		}
+		if query.GroupPrefix > 0 {
+			runes := []rune(key)
+			key = string(runes[:min(len(runes), query.GroupPrefix)])
+		}
+		groups[key]++
+	}
+	return groups
+}
+
+func sortRecordQuery(matched []decodedRecord, query *RecordQuery) {
+	field, desc := parseOrderBy(query.OrderBy)
+	if field == "" {
+		return
+	}
+	sort.SliceStable(matched, func(i, j int) bool {
+		left, hasLeft := matched[i].obj[field]
+		right, hasRight := matched[j].obj[field]
+		if !hasLeft || !hasRight {
+			return hasLeft
+		}
+		cmp := compareValues(left, right)
+		if desc {
+			return cmp > 0
+		}
+		return cmp < 0
+	})
 }
 
 func extractMatchingURLs(obj map[string]any, spec *URLExtractSpec, re *regexp.Regexp, seen map[string]bool, dst *[]string, labels map[string]string) {

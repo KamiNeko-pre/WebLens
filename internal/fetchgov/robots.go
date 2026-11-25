@@ -171,8 +171,9 @@ func (c *RobotsCache) Check(ctx context.Context, req Requester, target *url.URL)
 	if !ok || now.After(pol.expiresAt) {
 		robotsURL := hostKey + "/robots.txt"
 		resp, err := req.FetchRequest(ctx, acquisition.RequestOptions{
-			Method: http.MethodGet,
-			URL:    robotsURL,
+			Method:    http.MethodGet,
+			URL:       robotsURL,
+			Stateless: true,
 		})
 		if err != nil {
 			// Transport errors during robots lookup do not panic; treat transient fetch error conservatively or surface SSRF.

@@ -9,12 +9,12 @@ import (
 )
 
 const (
-	DefaultMaxBodyBytes    int64   = 5 * 1024 * 1024
-	DefaultRobotsTTL               = time.Hour
-	DefaultRequestsPerSec  float64 = 2.0
-	DefaultBurst                   = 4
-	DefaultCircuitThreshold        = 2
-	DefaultCircuitCooldown         = 60 * time.Second
+	DefaultMaxBodyBytes     int64   = 5 * 1024 * 1024
+	DefaultRobotsTTL                = time.Hour
+	DefaultRequestsPerSec   float64 = 2.0
+	DefaultBurst                    = 4
+	DefaultCircuitThreshold         = 2
+	DefaultCircuitCooldown          = 60 * time.Second
 )
 
 const (
@@ -52,7 +52,8 @@ func (e *GovernanceError) Unwrap() error { return e.Err }
 // inside connector definitions or logs.
 type AuthProfile struct {
 	Name           string   `json:"name"`
-	AllowedDomains []string `json:"allowed_domains"`
+	AllowedHosts   []string `json:"allowed_hosts,omitempty"`   // exact host or explicit *.example.com
+	AllowedDomains []string `json:"allowed_domains,omitempty"` // legacy exact hostname and subdomains
 	HeaderName     string   `json:"header_name,omitempty"`
 	HeaderPrefix   string   `json:"header_prefix,omitempty"`
 	QueryParam     string   `json:"query_param,omitempty"`
@@ -87,10 +88,11 @@ type RenderResult struct {
 }
 
 type FetchRequest struct {
-	URL           string
-	Method        string
-	Headers       map[string]string
-	Body          string
-	AuthProfile   string
+	URL            string
+	Method         string
+	Headers        map[string]string
+	Body           string
+	AuthProfile    string
 	AllowedDomains []string
+	Stateless      bool
 }

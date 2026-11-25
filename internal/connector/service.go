@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	"gorelay/internal/acquisition"
 	"gorelay/internal/contract"
 	"gorelay/internal/engine"
@@ -27,11 +29,13 @@ import (
 )
 
 type ServiceConfig struct {
-	RunnerURL          string
-	RunnerToken        string
-	CheckpointBaseURL  string // Internal worker callback base URL for remote lua-runner containers.
-	RespectRobots      bool
-	SnapshotDir        string
+	RunnerURL         string
+	RunnerToken       string
+	CheckpointBaseURL string // Internal worker callback base URL for remote lua-runner containers.
+	RespectRobots     bool
+	SnapshotDir       string
+	ExecuteLua        programrunner.Executor
+	SearchProvider    SearchProvider
 }
 
 type dedupFlight struct {
@@ -46,13 +50,14 @@ type taskWaiter struct {
 }
 
 type Service struct {
-	DB          *gorm.DB
-	Cfg         ServiceConfig
-	SafeClient  *fetchgov.SafeClient
-	Prober      *probe.Prober
-	Pipeline    *pipeline.Store
-	Runner      *programrunner.RunnerClient
-	Hub         *CheckpointHub
+	DB           *gorm.DB
+	Cfg          ServiceConfig
+	SafeClient   *fetchgov.SafeClient
+	Prober       *probe.Prober
+	Pipeline     *pipeline.Store
+	Runner       *programrunner.RunnerClient
+	Hub          *CheckpointHub
+	fetchFlights singleflight.Group
 	// InlineExec optionally simulates publisher+worker delivery synchronously in tests/single-process mode.
 	InlineExec func(context.Context, uint64) error
 	luaLimits  engine.ProgramLimits
@@ -66,10 +71,13 @@ type Service struct {
 	waitMu      sync.Mutex
 	taskWaiters map[uint64]*taskWaiter
 
+	trialMu sync.Mutex
+	trials  map[string]deployTrial
+
 	// Immutable version input-schema & version-stamped latest-job metadata caches.
-	metaMu          sync.RWMutex
-	verInputSchemas map[string]string
-	latestJobIDs    map[string]uint64
+	metaMu       sync.RWMutex
+	verInputs    map[string]versionInput
+	latestJobIDs map[string]uint64
 
 	// Non-blocking coalesced cache-hit telemetry flusher (removes hot-row write locks from read path).
 	teleMu         sync.Mutex
@@ -87,32 +95,38 @@ func (s *Service) WaitTelemetry() {
 	s.teleWG.Wait()
 }
 
-func (s *Service) getVersionInputSchema(ctx context.Context, sourceID string, version int) (string, error) {
+type versionInput struct {
+	schema      string
+	authProfile string
+}
+
+func (s *Service) getVersionInput(ctx context.Context, sourceID string, version int) (versionInput, error) {
 	key := fmt.Sprintf("%s:%d", sourceID, version)
 	s.metaMu.RLock()
-	if schema, ok := s.verInputSchemas[key]; ok {
+	if input, ok := s.verInputs[key]; ok {
 		s.metaMu.RUnlock()
-		return schema, nil
+		return input, nil
 	}
 	s.metaMu.RUnlock()
 
 	var ver ConnectorVersion
-	if err := s.DB.WithContext(ctx).Select("input_schema").First(&ver, "source_id = ? AND version = ?", sourceID, version).Error; err != nil {
-		return "", err
+	if err := s.DB.WithContext(ctx).Select("input_schema, auth_profile_ref").First(&ver, "source_id = ? AND version = ?", sourceID, version).Error; err != nil {
+		return versionInput{}, err
 	}
+	input := versionInput{schema: ver.InputSchema, authProfile: fetchgov.CanonicalAuthProfileID(ver.AuthProfileRef)}
 	s.metaMu.Lock()
-	if s.verInputSchemas == nil {
-		s.verInputSchemas = make(map[string]string, 32)
+	if s.verInputs == nil {
+		s.verInputs = make(map[string]versionInput, 32)
 	}
-	if len(s.verInputSchemas) >= 256 {
-		for k := range s.verInputSchemas {
-			delete(s.verInputSchemas, k)
+	if len(s.verInputs) >= 256 {
+		for k := range s.verInputs {
+			delete(s.verInputs, k)
 			break
 		}
 	}
-	s.verInputSchemas[key] = ver.InputSchema
+	s.verInputs[key] = input
 	s.metaMu.Unlock()
-	return ver.InputSchema, nil
+	return input, nil
 }
 
 func (s *Service) getLatestSucceededJobID(ctx context.Context, sourceID, versionStamp string) uint64 {
@@ -199,7 +213,7 @@ func (s *Service) recordCacheHitAsync(sourceID string, jobID uint64, executor st
 }
 
 func Migrate(db *gorm.DB) error {
-	return db.AutoMigrate(&Connector{}, &ConnectorVersion{}, &DriftEvent{}, &ExecutionMetric{})
+	return repository.AutoMigrate(db, &Connector{}, &ConnectorVersion{}, &DriftEvent{}, &ExecutionMetric{}, &CanaryCheckRun{})
 }
 
 func NewService(db *gorm.DB, gov *fetchgov.SafeClient, pipe *pipeline.Store, cfg ServiceConfig) (*Service, error) {
@@ -245,6 +259,7 @@ func NewService(db *gorm.DB, gov *fetchgov.SafeClient, pipe *pipeline.Store, cfg
 }
 
 type ListSourcesInput struct {
+	SourceID        string
 	Domain          string
 	URL             string
 	Keyword         string
@@ -267,6 +282,9 @@ type ConnectorView struct {
 	ConsecutiveFailures int        `json:"consecutive_failures"`
 	LastVerifiedAt      *time.Time `json:"last_verified_at,omitempty"`
 	LastDriftReason     string     `json:"last_drift_reason,omitempty"`
+	LastCanaryStatus    string     `json:"last_canary_status,omitempty"`
+	LastCanaryAt        *time.Time `json:"last_canary_at,omitempty"`
+	LastCanaryError     string     `json:"last_canary_error,omitempty"`
 	FreshCacheAvailable bool       `json:"fresh_cache_available,omitempty"`
 	CachedRecords       int64      `json:"cached_records,omitempty"`
 	InputSchema         any        `json:"input_schema,omitempty"`
@@ -284,6 +302,18 @@ func (s *Service) ListSources(ctx context.Context, in ListSourcesInput) (ListSou
 		in.PageSize = 20
 	}
 	q := s.DB.WithContext(ctx).Model(&Connector{})
+	if in.SourceID != "" {
+		if err := s.AuthorizeSource(ctx, in.SourceID); err != nil {
+			return ListSourcesPage{}, err
+		}
+		q = q.Where("source_id = ?", in.SourceID)
+	}
+	if caller, limited := contract.CallerFromContext(ctx); limited {
+		q = q.Where(`EXISTS (SELECT 1 FROM connector_versions AS v
+			WHERE v.source_id = connectors.source_id AND v.version = connectors.active_version)
+			AND NOT EXISTS (SELECT 1 FROM connector_versions AS v
+			WHERE v.source_id = connectors.source_id AND COALESCE(LOWER(v.auth_profile_ref), '') NOT IN ?)`, caller.AllowedProfiles)
+	}
 	domain := strings.ToLower(strings.TrimSpace(in.Domain))
 	if domain == "" && strings.TrimSpace(in.URL) != "" {
 		if u, err := url.Parse(in.URL); err == nil {
@@ -318,6 +348,7 @@ func (s *Service) ListSources(ctx context.Context, in ListSourcesInput) (ListSou
 	now := time.Now().UTC()
 	cachedCounts := make(map[string]int64, len(rows))
 	activeVersions := make(map[string]ConnectorVersion, len(rows))
+	latestCanary := make(map[string]CanaryCheckRun, len(rows))
 	if len(rows) > 0 {
 		ids := make([]string, 0, len(rows))
 		wantedVer := make(map[string]int, len(rows))
@@ -348,6 +379,18 @@ func (s *Service) ListSources(ctx context.Context, in ListSourcesInput) (ListSou
 				}
 			}
 		}
+		var canaries []CanaryCheckRun
+		if err := s.DB.WithContext(ctx).
+			Where("source_id IN ?", ids).
+			Order("id DESC").
+			Limit(len(ids) * 4).
+			Find(&canaries).Error; err == nil {
+			for _, run := range canaries {
+				if _, seen := latestCanary[run.SourceID]; !seen {
+					latestCanary[run.SourceID] = run
+				}
+			}
+		}
 	}
 	out := ListSourcesPage{Connectors: make([]ConnectorView, 0, len(rows)), Total: total}
 	for _, c := range rows {
@@ -365,6 +408,12 @@ func (s *Service) ListSources(ctx context.Context, in ListSourcesInput) (ListSou
 			LastVerifiedAt:      c.LastVerifiedAt,
 			LastDriftReason:     c.LastDriftReason,
 			CachedRecords:       cachedCounts[c.SourceID],
+		}
+		if run, ok := latestCanary[c.SourceID]; ok {
+			t := run.CheckedAt
+			view.LastCanaryStatus = run.Status
+			view.LastCanaryAt = &t
+			view.LastCanaryError = run.Error
 		}
 		if in.FreshnessTTLSec > 0 && c.Status == StatusActive && c.LastVerifiedAt != nil {
 			if now.Sub(*c.LastVerifiedAt) <= time.Duration(in.FreshnessTTLSec)*time.Second {
@@ -394,20 +443,23 @@ func (s *Service) ListSources(ctx context.Context, in ListSourcesInput) (ListSou
 }
 
 type DeployAndRunInput struct {
-	SourceID     string          `json:"source_id"`
-	Kind         string          `json:"kind"`     // data | discovery
-	Executor     string          `json:"executor"` // http_api | lua_sandbox
-	Description  string          `json:"description"`
-	TargetURL    string          `json:"target_url"`
-	SpecOrCode   string          `json:"spec_or_code"`
-	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
-	OutputSchema json.RawMessage `json:"output_schema"`
-	Params       map[string]any        `json:"params,omitempty"`
-	AuthProfile  string                `json:"auth_profile,omitempty"`
+	SourceID     string                           `json:"source_id"`
+	Kind         string                           `json:"kind"`     // data | discovery
+	Executor     string                           `json:"executor"` // http_api | lua_sandbox
+	Description  string                           `json:"description"`
+	TargetURL    string                           `json:"target_url"`
+	SpecOrCode   string                           `json:"spec_or_code"`
+	InputSchema  json.RawMessage                  `json:"input_schema,omitempty"`
+	OutputSchema json.RawMessage                  `json:"output_schema"`
+	Params       map[string]any                   `json:"params,omitempty"`
+	AuthProfile  string                           `json:"auth_profile,omitempty"`
 	WaitMS       int                              `json:"wait_ms,omitempty"`
 	RollbackTo   int                              `json:"rollback_to,omitempty"`
 	Query        *pipeline.RecordQuery            `json:"query,omitempty"`
 	Queries      map[string]*pipeline.RecordQuery `json:"queries,omitempty"`
+	DryRun       bool                             `json:"-"`
+	UseTrial     bool                             `json:"-"`
+	ProbeRef     string                           `json:"-"`
 }
 
 type RunConnectorInput struct {
@@ -420,6 +472,7 @@ type RunConnectorInput struct {
 	ForceRefresh    bool                             `json:"force_refresh,omitempty"`
 	Query           *pipeline.RecordQuery            `json:"query,omitempty"`
 	Queries         map[string]*pipeline.RecordQuery `json:"queries,omitempty"`
+	RequireJob      bool                             `json:"-"`
 }
 
 type ExecutionResponse struct {
@@ -438,14 +491,32 @@ type ExecutionResponse struct {
 	Data             *pipeline.DeliveredPage  `json:"data,omitempty"`
 	Drift            *pipeline.DriftDiagnosis `json:"drift,omitempty"`
 	Error            string                   `json:"error,omitempty"`
+	DryRun           bool                     `json:"dry_run,omitempty"`
+	OK               bool                     `json:"ok,omitempty"`
+	SampleRows       []map[string]any         `json:"sample_rows,omitempty"`
+	RowsCount        int                      `json:"rows_count,omitempty"`
+	HTMLExcerpt      string                   `json:"-"`
 }
 
 func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseURL string) (ExecutionResponse, error) {
+	if err := contract.AuthorizeWrite(ctx); err != nil {
+		return ExecutionResponse{}, err
+	}
 	in.SourceID = strings.TrimSpace(in.SourceID)
+	in.AuthProfile = fetchgov.CanonicalAuthProfileID(in.AuthProfile)
 	if in.SourceID == "" {
 		return ExecutionResponse{}, fmt.Errorf("source_id is required")
 	}
+	if err := contract.AuthorizeProfile(ctx, in.AuthProfile); err != nil && in.RollbackTo == 0 {
+		return ExecutionResponse{}, err
+	}
+	if err := authorizeSourceProfiles(s.DB.WithContext(ctx), ctx, in.SourceID, true); err != nil {
+		return ExecutionResponse{}, err
+	}
 	if in.RollbackTo > 0 {
+		if in.DryRun {
+			return ExecutionResponse{}, fmt.Errorf("rollback_to requires dry_run=false")
+		}
 		if err := s.RollbackVersion(ctx, in.SourceID, in.RollbackTo); err != nil {
 			return ExecutionResponse{}, err
 		}
@@ -485,10 +556,8 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 	allowLegalEmpty := parameterized && parsedOut.MinRows == 0
 
 	targetURL := strings.TrimSpace(in.TargetURL)
-	var domain string
-	var trial trialOutcome
+	var spec APISpec
 	if in.Executor == ExecutorHTTPAPI {
-		var spec APISpec
 		if err := json.Unmarshal([]byte(in.SpecOrCode), &spec); err != nil {
 			return ExecutionResponse{}, fmt.Errorf("invalid APISpec JSON: %w", err)
 		}
@@ -498,27 +567,77 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 		if targetURL == "" {
 			targetURL = spec.URLTemplate
 		}
-		trial, err = s.validateAPITrial(ctx, spec, in.Params, in.AuthProfile, parsedOut, allowLegalEmpty)
-		if err != nil {
-			res := s.intactStateResponse(ctx, in.SourceID, "failed", err.Error())
-			res.Drift = trial.Drift
-			return res, fmt.Errorf("trial validation failed (connector not published): %w", err)
-		}
 		if b, mErr := json.Marshal(spec); mErr == nil {
 			in.SpecOrCode = string(b)
 		}
-	} else {
-		if targetURL == "" {
-			return ExecutionResponse{}, fmt.Errorf("target_url is required for lua_sandbox")
+	}
+	if in.Executor == ExecutorLuaSandbox && targetURL == "" {
+		return ExecutionResponse{}, fmt.Errorf("target_url is required for lua_sandbox")
+	}
+	targetURL, err = s.SafeClient.ScopedTarget(targetURL, in.AuthProfile)
+	if err != nil {
+		return ExecutionResponse{}, err
+	}
+
+	var expectedVersion int
+	var trial trialOutcome
+	var trialKey string
+	var reuse bool
+	if in.UseTrial || in.DryRun {
+		trialKey = contract.HashJSON([]any{in.SourceID, in.Kind, in.Executor, targetURL, in.SpecOrCode, normInJSON, normOutJSON, in.Params, in.AuthProfile, in.ProbeRef})
+		if saved, ok := s.loadDeployTrial(trialKey); ok && !in.DryRun {
+			trial, expectedVersion, reuse = saved.outcome, saved.version, true
+		} else {
+			var current Connector
+			dbErr := s.DB.WithContext(ctx).Select("active_version").Take(&current, "source_id = ?", in.SourceID).Error
+			if dbErr != nil && !errors.Is(dbErr, gorm.ErrRecordNotFound) {
+				return ExecutionResponse{}, dbErr
+			}
+			expectedVersion = current.ActiveVersion
 		}
-		trial, err = s.validateLuaTrial(ctx, targetURL, in.SpecOrCode, in.Params, in.AuthProfile, parsedOut, allowLegalEmpty)
+	}
+	if !reuse {
+		var seed *acquisition.Response
+		if in.ProbeRef != "" {
+			cached, ok := s.Prober.LookupReference(in.ProbeRef, targetURL, in.AuthProfile)
+			if !ok {
+				return ExecutionResponse{}, fmt.Errorf("probe_ref expired or does not match target_url and auth_profile")
+			}
+			seed = &cached
+		}
+		trialCtx := ctx
+		if in.DryRun {
+			trialTimeout := 15 * time.Second
+			if in.WaitMS > 0 {
+				trialTimeout = time.Duration(in.WaitMS) * time.Millisecond
+			}
+			if trialTimeout > 30*time.Second {
+				trialTimeout = 30 * time.Second
+			}
+			var cancel context.CancelFunc
+			trialCtx, cancel = context.WithTimeout(ctx, trialTimeout)
+			defer cancel()
+		}
+		if in.Executor == ExecutorHTTPAPI {
+			trial, err = s.validateAPITrial(trialCtx, spec, withOptionalSchemaDefaults(normInJSON, in.Params), in.AuthProfile, parsedOut, allowLegalEmpty, targetURL, seed)
+		} else {
+			trial, err = s.validateLuaTrial(trialCtx, targetURL, in.SpecOrCode, in.Params, in.AuthProfile, parsedOut, allowLegalEmpty, seed, in.UseTrial)
+		}
 		if err != nil {
 			res := s.intactStateResponse(ctx, in.SourceID, "failed", err.Error())
 			res.Drift = trial.Drift
+			if in.DryRun {
+				res.HTMLExcerpt = trialHTMLExcerpt(trial.Evidence)
+			}
 			return res, fmt.Errorf("trial validation failed (connector not published): %w", err)
 		}
 	}
+	if in.DryRun {
+		s.storeDeployTrial(trialKey, expectedVersion, trial)
+		return trial.preview(in.SourceID, in.Executor, parsedOut), nil
+	}
 
+	var domain string
 	if u, uErr := url.Parse(targetURL); uErr == nil {
 		domain = strings.ToLower(u.Hostname())
 	}
@@ -538,9 +657,26 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 	var hasRemainingPages bool
 	now := time.Now().UTC()
 
+	var stagedCaptures []pipeline.StagedCapture
+	if in.UseTrial {
+		stagedCaptures, err = s.Pipeline.StageCaptureEvidence(ctx, in.AuthProfile, targetURL, trial.Evidence)
+		if err != nil {
+			return ExecutionResponse{}, err
+		}
+	}
+	var redundantBlobKeys []string
+
 	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing Connector
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&existing, "source_id = ?", in.SourceID).Error
+		if err == nil {
+			if authErr := authorizeSourceProfiles(tx, ctx, in.SourceID, false); authErr != nil {
+				return authErr
+			}
+		}
+		if (err == nil || errors.Is(err, gorm.ErrRecordNotFound)) && in.UseTrial && existing.ActiveVersion != expectedVersion {
+			return fmt.Errorf("active version changed from %d to %d; rerun dry_run", expectedVersion, existing.ActiveVersion)
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			publishedVersion = 1
 			c := Connector{
@@ -552,6 +688,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 				Description:    in.Description,
 				ActiveVersion:  publishedVersion,
 				Status:         StatusActive,
+				LastParamsJSON: sanitizeStorableParamsJSON(params),
 				LastVerifiedAt: &now,
 				LastUsedAt:     &now,
 			}
@@ -561,14 +698,18 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 		} else if err != nil {
 			return err
 		} else {
+			var maxVersion int
+			if err := tx.Model(&ConnectorVersion{}).Where("source_id = ?", in.SourceID).Select("COALESCE(MAX(version), 0)").Scan(&maxVersion).Error; err != nil {
+				return err
+			}
+			publishedVersion = maxVersion + 1
 			if existing.Status == StatusDegraded {
 				hitType = HitRepair
 				_ = tx.Model(&DriftEvent{}).
 					Where("source_id = ? AND resolved_by_version = 0", in.SourceID).
-					Update("resolved_by_version", existing.ActiveVersion+1).Error
+					Update("resolved_by_version", publishedVersion).Error
 			}
-			publishedVersion = existing.ActiveVersion + 1
-			if err := tx.Model(&Connector{}).Where("source_id = ?", in.SourceID).Updates(map[string]any{
+			updates := map[string]any{
 				"kind":                 in.Kind,
 				"executor":             in.Executor,
 				"domain":               domain,
@@ -580,20 +721,27 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 				"last_drift_reason":    "",
 				"last_verified_at":     now,
 				"last_used_at":         now,
-			}).Error; err != nil {
+			}
+			if storedParams := sanitizeStorableParamsJSON(params); storedParams != "" {
+				updates["last_params_json"] = storedParams
+			}
+			if err := tx.Model(&Connector{}).Where("source_id = ?", in.SourceID).Updates(updates).Error; err != nil {
 				return err
 			}
 		}
 
 		ver := ConnectorVersion{
-			SourceID:       in.SourceID,
-			Version:        publishedVersion,
-			Executor:       in.Executor,
-			ArtifactHash:   contract.HashJSON([]any{in.Executor, in.SpecOrCode, normInJSON, normOutJSON}),
-			SpecOrCode:     in.SpecOrCode,
-			InputSchema:    normInJSON,
-			OutputSchema:   normOutJSON,
-			AuthProfileRef: in.AuthProfile,
+			SourceID:         in.SourceID,
+			Version:          publishedVersion,
+			Executor:         in.Executor,
+			ArtifactHash:     contract.HashJSON([]any{in.Executor, in.SpecOrCode, normInJSON, normOutJSON}),
+			SpecOrCode:       in.SpecOrCode,
+			TargetURL:        targetURL,
+			PrimaryResponse:  in.UseTrial && in.Executor == ExecutorLuaSandbox,
+			UseCaptureEvents: in.UseTrial,
+			InputSchema:      normInJSON,
+			OutputSchema:     normOutJSON,
+			AuthProfileRef:   in.AuthProfile,
 		}
 		if err := tx.Create(&ver).Error; err != nil {
 			return err
@@ -608,7 +756,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 				cpJSON = string(rawCP)
 			}
 		}
-		dedupKey := contract.HashJSON([]any{in.SourceID, publishedVersion, targetURL, params})
+		dedupKey := executionKeys(in.SourceID, publishedVersion, targetURL, in.AuthProfile, params)[0]
 		taskRow := taskmodel.CrawlTask{
 			RequestKey:       "conn:" + contract.RandomToken(),
 			TraceID:          contract.TraceIDFromContext(ctx),
@@ -648,10 +796,16 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 			AllowEmptyBatch:  allowLegalEmpty,
 			RequireNonEmpty:  !allowLegalEmpty,
 			SkipMinRows:      hasRemainingPages,
+			StageOnly:        hasRemainingPages,
+			TargetURL:        targetURL,
+			AuthProfileID:    in.AuthProfile,
+			UseCaptureEvents: in.UseTrial,
+			StagedCaptures:   stagedCaptures,
 		})
 		if err != nil {
 			return err
 		}
+		redundantBlobKeys = append(redundantBlobKeys, ingestRes.RedundantBlobKeys...)
 		if err := tx.Model(&taskmodel.CrawlTask{}).Where("id = ?", taskRow.ID).
 			Update("records_saved", ingestRes.SavedRows).Error; err != nil {
 			return err
@@ -669,11 +823,18 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 		}
 
 		// Multi-page connector: enqueue outbox so Worker resumes cleanly from page 2.
-		outbox := taskmodel.TaskOutbox{TaskID: taskRow.ID}
+		outbox := taskmodel.TaskOutbox{TaskID: taskRow.ID, DispatchAttempt: taskRow.DispatchAttempt}
 		return tx.Create(&outbox).Error
 	})
 	if err != nil {
+		s.Pipeline.CleanupStagedCaptures(ctx, stagedCaptures)
 		return ExecutionResponse{}, err
+	}
+	s.Pipeline.RemoveRedundantBlobKeys(ctx, redundantBlobKeys)
+	if in.UseTrial {
+		s.trialMu.Lock()
+		delete(s.trials, trialKey)
+		s.trialMu.Unlock()
 	}
 
 	if !hasRemainingPages {
@@ -688,17 +849,35 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 }
 
 func (s *Service) RollbackVersion(ctx context.Context, sourceID string, targetVersion int) error {
+	if err := s.AuthorizeSource(ctx, sourceID); err != nil {
+		return err
+	}
 	var ver ConnectorVersion
 	if err := s.DB.WithContext(ctx).First(&ver, "source_id = ? AND version = ?", sourceID, targetVersion).Error; err != nil {
 		return fmt.Errorf("target version %d for %q not found: %w", targetVersion, sourceID, err)
 	}
-	res := s.DB.WithContext(ctx).Model(&Connector{}).Where("source_id = ?", sourceID).Updates(map[string]any{
+	updates := map[string]any{
 		"executor":             ver.Executor,
 		"active_version":       targetVersion,
 		"status":               StatusActive,
 		"consecutive_failures": 0,
 		"last_drift_reason":    "",
-	})
+	}
+	if ver.TargetURL != "" {
+		updates["url_pattern"] = ver.TargetURL
+		if u, err := url.Parse(ver.TargetURL); err == nil {
+			updates["domain"] = strings.ToLower(u.Hostname())
+		}
+	}
+	query := s.DB.WithContext(ctx).Model(&Connector{}).Where("source_id = ?", sourceID)
+	if caller, limited := contract.CallerFromContext(ctx); limited {
+		query = query.Where(`NOT EXISTS (SELECT 1 FROM connector_versions AS v
+			WHERE v.source_id = connectors.source_id AND COALESCE(LOWER(v.auth_profile_ref), '') NOT IN ?)`, caller.AllowedProfiles)
+	}
+	res := query.Updates(updates)
+	if _, limited := contract.CallerFromContext(ctx); limited && res.Error == nil && res.RowsAffected == 0 {
+		return contract.ErrForbidden
+	}
 	if res.Error == nil && s.Pipeline != nil {
 		s.Pipeline.InvalidateSourceCache(sourceID)
 	}
@@ -706,7 +885,13 @@ func (s *Service) RollbackVersion(ctx context.Context, sourceID string, targetVe
 }
 
 func (s *Service) RunConnector(ctx context.Context, in RunConnectorInput, baseURL string) (ExecutionResponse, error) {
+	if err := contract.AuthorizeWrite(ctx); err != nil {
+		return ExecutionResponse{}, err
+	}
 	start := time.Now()
+	if err := s.AuthorizeSource(ctx, in.SourceID); err != nil {
+		return ExecutionResponse{}, err
+	}
 	var conn Connector
 	if err := s.DB.WithContext(ctx).First(&conn, "source_id = ?", strings.TrimSpace(in.SourceID)).Error; err != nil {
 		return ExecutionResponse{}, fmt.Errorf("connector %q not found: %w", in.SourceID, err)
@@ -714,11 +899,14 @@ func (s *Service) RunConnector(ctx context.Context, in RunConnectorInput, baseUR
 	if conn.Status == StatusDisabled {
 		return ExecutionResponse{}, fmt.Errorf("connector %q is disabled", conn.SourceID)
 	}
-	inputSchema, err := s.getVersionInputSchema(ctx, conn.SourceID, conn.ActiveVersion)
+	version, err := s.getVersionInput(ctx, conn.SourceID, conn.ActiveVersion)
 	if err != nil {
 		return ExecutionResponse{}, err
 	}
-	if err := contract.ValidateParameters(inputSchema, in.Params); err != nil {
+	if err := contract.AuthorizeProfile(ctx, version.authProfile); err != nil {
+		return ExecutionResponse{}, err
+	}
+	if err := contract.ValidateParameters(version.schema, in.Params); err != nil {
 		return ExecutionResponse{}, err
 	}
 	targetURL := strings.TrimSpace(in.TargetURL)
@@ -726,13 +914,17 @@ func (s *Service) RunConnector(ctx context.Context, in RunConnectorInput, baseUR
 	if targetURL == "" {
 		targetURL = conn.URLPattern
 	}
+	targetURL, err = s.SafeClient.ScopedTarget(targetURL, version.authProfile)
+	if err != nil {
+		return ExecutionResponse{}, err
+	}
 
 	params := in.Params
 	if params == nil {
 		params = map[string]any{}
 	}
-	parameterized := conn.Kind == KindDiscovery || len(params) > 0 || contract.HasDeclaredParameters([]byte(inputSchema))
-	dedupKey := contract.HashJSON([]any{conn.SourceID, conn.ActiveVersion, targetURL, params})
+	parameterized := in.RequireJob || conn.Kind == KindDiscovery || len(params) > 0 || contract.HasDeclaredParameters([]byte(version.schema))
+	keys := executionKeys(conn.SourceID, conn.ActiveVersion, targetURL, version.authProfile, params)
 
 	// Fast Cache Hit path when requested freshness TTL is satisfied, target_url is not overridden, and source is healthy.
 	if !in.ForceRefresh && !urlOverridden && in.FreshnessTTLSec > 0 && conn.Status == StatusActive && conn.LastVerifiedAt != nil {
@@ -740,8 +932,8 @@ func (s *Service) RunConnector(ctx context.Context, in RunConnectorInput, baseUR
 		if parameterized {
 			var cachedTask taskmodel.CrawlTask
 			if s.DB.WithContext(ctx).
-				Where("source_id = ? AND connector_version = ? AND active_dedup_key = ? AND status = ?",
-					conn.SourceID, conn.ActiveVersion, dedupKey, taskmodel.StatusSucceeded).
+				Where("source_id = ? AND connector_version = ? AND active_dedup_key IN ? AND status = ?",
+					conn.SourceID, conn.ActiveVersion, keys, taskmodel.StatusSucceeded).
 				Order("id DESC").First(&cachedTask).Error == nil {
 				ts := cachedTask.FinishedAt
 				if ts == nil {
@@ -814,18 +1006,22 @@ func (s *Service) RunConnector(ctx context.Context, in RunConnectorInput, baseUR
 	if conn.Executor == ExecutorHTTPAPI {
 		hitType = HitAPIReuse
 	}
-	return s.enqueueAndWait(ctx, conn.SourceID, conn.ActiveVersion, conn.Executor, targetURL, in.Params, hitType, in.WaitMS, baseURL, in.Query, in.Queries)
+	return s.enqueueAndWait(ctx, conn.SourceID, conn.ActiveVersion, conn.Executor, targetURL, params, keys, hitType, in.WaitMS, baseURL, in.Query, in.Queries)
 }
 
-func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version int, executor, targetURL string, params map[string]any, hitType string, waitMS int, baseURL string, query *pipeline.RecordQuery, queries map[string]*pipeline.RecordQuery) (ExecutionResponse, error) {
-	if params == nil {
-		params = map[string]any{}
+func executionKeys(sourceID string, version int, targetURL, profile string, params map[string]any) []string {
+	return []string{
+		contract.HashJSON([]any{"source", profile, sourceID, version, targetURL, params}),
+		contract.HashJSON([]any{sourceID, version, targetURL, params}),
 	}
+}
+
+func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version int, executor, targetURL string, params map[string]any, keys []string, hitType string, waitMS int, baseURL string, query *pipeline.RecordQuery, queries map[string]*pipeline.RecordQuery) (ExecutionResponse, error) {
 	paramsRaw, err := json.Marshal(params)
 	if err != nil {
 		return ExecutionResponse{}, err
 	}
-	dedupKey := contract.HashJSON([]any{sourceID, version, targetURL, params})
+	dedupKey := keys[0]
 
 	// In-process flight leader collapses concurrent bursts (e.g. 200 callers) to 1 DB lookup+insert
 	// without holding a blocking lock across N serialized MySQL SELECTs.
@@ -864,7 +1060,7 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 	admitCtx, admitCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	var existing taskmodel.CrawlTask
 	if err := s.DB.WithContext(admitCtx).
-		Where("inflight_dedup_key = ?", dedupKey).
+		Where("inflight_dedup_key IN ?", keys).
 		Order("id DESC").First(&existing).Error; err == nil {
 		admitCancel()
 		flight.taskID = existing.ID
@@ -889,8 +1085,20 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 		HitType:          hitType,
 		HitsTracked:      true,
 	}
-	if err := repository.CreateQueuedCrawlTaskWithOutboxOn(admitCtx, s.DB, &taskRow); err != nil {
-		if isDuplicateKeyErr(err) {
+	var createErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		createErr = repository.CreateQueuedCrawlTaskWithOutboxOn(admitCtx, s.DB, &taskRow)
+		if createErr == nil || !isDeadlockErr(createErr) {
+			break
+		}
+		select {
+		case <-time.After(time.Duration(5*(attempt+1)) * time.Millisecond):
+		case <-admitCtx.Done():
+			break
+		}
+	}
+	if createErr != nil {
+		if isDuplicateKeyErr(createErr) || isDeadlockErr(createErr) {
 			var winner taskmodel.CrawlTask
 			findErr := s.DB.WithContext(admitCtx).
 				Where("inflight_dedup_key = ?", dedupKey).
@@ -912,9 +1120,9 @@ func (s *Service) enqueueAndWait(ctx context.Context, sourceID string, version i
 			}
 		}
 		admitCancel()
-		flight.err = err
+		flight.err = createErr
 		finishFlight()
-		return ExecutionResponse{}, err
+		return ExecutionResponse{}, createErr
 	}
 	admitCancel()
 	flight.taskID = taskRow.ID
@@ -939,6 +1147,17 @@ func isDuplicateKeyErr(err error) bool {
 	return strings.Contains(msg, "duplicate entry") ||
 		strings.Contains(msg, "1062") ||
 		strings.Contains(msg, "unique constraint failed")
+}
+
+func isDeadlockErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "1213") ||
+		strings.Contains(msg, "1205") ||
+		strings.Contains(msg, "deadlock found") ||
+		strings.Contains(msg, "lock wait timeout")
 }
 
 func (s *Service) waitForTask(ctx context.Context, taskID uint64, waitMS int, baseURL string, query *pipeline.RecordQuery, queries map[string]*pipeline.RecordQuery) (ExecutionResponse, error) {
@@ -1066,6 +1285,9 @@ func (s *Service) BuildJobResponseWithDelivery(ctx context.Context, taskID uint6
 	if err := s.DB.WithContext(ctx).First(&t, taskID).Error; err != nil {
 		return ExecutionResponse{}, err
 	}
+	if err := s.authorizeJobVersion(ctx, t); err != nil {
+		return ExecutionResponse{}, err
+	}
 	out := ExecutionResponse{
 		JobID:        t.ID,
 		SourceID:     t.SourceID,
@@ -1084,7 +1306,7 @@ func (s *Service) BuildJobResponseWithDelivery(ctx context.Context, taskID uint6
 			return out, err
 		}
 		out.Data = &page
-	} else if t.Status == taskmodel.StatusFailed || t.Status == taskmodel.StatusCancelled {
+	} else if (t.Status == taskmodel.StatusFailed || t.Status == taskmodel.StatusCancelled) && s.AuthorizeSource(ctx, t.SourceID) == nil {
 		var conn Connector
 		if err := s.DB.WithContext(ctx).Select("active_version").First(&conn, "source_id = ?", t.SourceID).Error; err == nil {
 			out.ActiveVersion = conn.ActiveVersion
@@ -1101,6 +1323,9 @@ func (s *Service) BuildJobResponseWithDelivery(ctx context.Context, taskID uint6
 }
 
 func (s *Service) CancelJob(ctx context.Context, jobID uint64) (ExecutionResponse, error) {
+	if err := s.AuthorizeJob(ctx, jobID); err != nil {
+		return ExecutionResponse{}, err
+	}
 	row, err := repository.CancelCrawlTask(ctx, s.DB, jobID)
 	if err != nil {
 		return ExecutionResponse{}, err
@@ -1175,8 +1400,11 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 					cpStr = string(raw)
 				}
 			}
-			skipMinRows := isPaginatedAPI || cursor != nil
+			skipMinRows := isPaginatedAPI || cursor != nil || (ver.PrimaryResponse && (t.CheckpointJSON != "" || batchCount > 1))
 			requireNonEmpty := !allowLegalEmpty && t.RecordsSaved == 0 && batchCount == 1 && cursor == nil
+			if ver.Executor == ExecutorLuaSandbox {
+				normalizeLuaProvenance(records, evidence, t.URL, ver.PrimaryResponse)
+			}
 			saveErr := s.commitBatchCAS(ctx, t, ver, outSchema, cpStr, records, evidence, requireNonEmpty, allowLegalEmpty, !isTargetOverride, skipMinRows, &totalSaved)
 			if saveErr != nil {
 				lastBatchErr = saveErr
@@ -1187,6 +1415,7 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 
 	var finalEvidence []acquisition.Response
 	var finalRows []map[string]any
+	var jobRows int64
 	switch ver.Executor {
 	case ExecutorHTTPAPI:
 		var spec APISpec
@@ -1202,7 +1431,7 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 		} else if spec.Pagination != "" && !strings.EqualFold(spec.Pagination, "none") && spec.MaxPages != 1 {
 			isPaginatedAPI = true
 		}
-		finalRows, finalEvidence, err = ExecuteHTTPAPI(ctx, s.SafeClient, spec, params, ver.AuthProfileRef, 0, cpHooks)
+		finalRows, finalEvidence, err = ExecuteHTTPAPI(ctx, s.SafeClient, spec, withOptionalSchemaDefaults(ver.InputSchema, params), ver.AuthProfileRef, 0, cpHooks)
 		if err != nil {
 			if lastBatchErr != nil && (errors.Is(lastBatchErr, pipeline.ErrSilentDrift) || errors.Is(lastBatchErr, repository.ErrTaskTransitionConflict)) {
 				return nil, fmt.Errorf("%w: %v", lastBatchErr, err)
@@ -1244,6 +1473,20 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 				return nil, cerr
 			}
 		}
+		if ver.PrimaryResponse {
+			if err := s.DB.WithContext(ctx).Model(&pipeline.JobRecordHit{}).Where("job_id = ?", t.ID).Count(&jobRows).Error; err != nil {
+				return nil, err
+			}
+			if jobRows < int64(outSchema.MinRows) {
+				drift := &pipeline.DriftDiagnosis{
+					Code: "ROW_COUNT_BELOW_BASELINE", Reason: fmt.Sprintf("yielded %d rows across pages, below expected min_rows %d", jobRows, outSchema.MinRows), TotalRows: int(jobRows),
+				}
+				if !isTargetOverride {
+					_ = s.recordDriftFailure(ctx, t, ver, drift)
+				}
+				return nil, fmt.Errorf("%w: %s", pipeline.ErrSilentDrift, drift.Reason)
+			}
+		}
 	default:
 		return nil, fmt.Errorf("unknown executor %q", ver.Executor)
 	}
@@ -1251,19 +1494,32 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 	latencyMS := time.Since(started).Milliseconds()
 	_ = finalRows
 	return func(tx *gorm.DB) error {
-		now := time.Now().UTC()
-		if err := tx.Model(&taskmodel.CrawlTask{}).Where("id = ?", t.ID).Updates(map[string]any{
-			"latency_ms":   latencyMS,
-			"hits_tracked": true,
-		}).Error; err != nil {
+		if err := s.Pipeline.PromoteJobToCurrentTx(ctx, tx, t.SourceID, t.ID); err != nil {
 			return err
 		}
-		if err := tx.Model(&Connector{}).Where("source_id = ?", t.SourceID).Updates(map[string]any{
+		now := time.Now().UTC()
+		jobUpdates := map[string]any{
+			"latency_ms":   latencyMS,
+			"hits_tracked": true,
+		}
+		if ver.PrimaryResponse {
+			jobUpdates["records_saved"] = jobRows
+		}
+		if err := tx.Model(&taskmodel.CrawlTask{}).Where("id = ?", t.ID).Updates(jobUpdates).Error; err != nil {
+			return err
+		}
+		connUpdates := map[string]any{
 			"reuse_count":          gorm.Expr("reuse_count + 1"),
 			"consecutive_failures": 0,
 			"last_verified_at":     now,
 			"last_used_at":         now,
-		}).Error; err != nil {
+		}
+		if !isTargetOverride {
+			if storedParams := sanitizeStorableParamsJSON(params); storedParams != "" {
+				connUpdates["last_params_json"] = storedParams
+			}
+		}
+		if err := tx.Model(&Connector{}).Where("source_id = ? AND active_version = ?", t.SourceID, t.ConnectorVersion).Updates(connUpdates).Error; err != nil {
 			return err
 		}
 		return tx.Create(&ExecutionMetric{
@@ -1292,6 +1548,15 @@ func (s *Service) commitBatchCAS(
 	totalSaved *int,
 ) error {
 	var detectedDrift *pipeline.DriftDiagnosis
+	var stagedCaptures []pipeline.StagedCapture
+	if ver.UseCaptureEvents {
+		var stageErr error
+		stagedCaptures, stageErr = s.Pipeline.StageCaptureEvidence(ctx, fetchgov.CanonicalAuthProfileID(ver.AuthProfileRef), t.URL, evidence)
+		if stageErr != nil {
+			return stageErr
+		}
+	}
+	var redundantBlobKeys []string
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var cur taskmodel.CrawlTask
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&cur, t.ID).Error; err != nil {
@@ -1310,6 +1575,11 @@ func (s *Service) commitBatchCAS(
 			AllowEmptyBatch:  allowEmpty || !requireNonEmpty,
 			RequireNonEmpty:  requireNonEmpty,
 			SkipMinRows:      skipMinRows,
+			StageOnly:        true,
+			TargetURL:        t.URL,
+			AuthProfileID:    fetchgov.CanonicalAuthProfileID(ver.AuthProfileRef),
+			UseCaptureEvents: ver.UseCaptureEvents,
+			StagedCaptures:   stagedCaptures,
 		})
 		if err != nil {
 			if errors.Is(err, pipeline.ErrSilentDrift) && ingestRes.Drift != nil {
@@ -1317,10 +1587,16 @@ func (s *Service) commitBatchCAS(
 			}
 			return err
 		}
+		redundantBlobKeys = append(redundantBlobKeys, ingestRes.RedundantBlobKeys...)
 		changed := ingestRes.SavedRows
 		*totalSaved += changed
 		return repository.UpdateCrawlTaskCheckpointCAS(ctx, tx, t.ID, t.RunToken, cpJSON, changed)
 	})
+	if err != nil {
+		s.Pipeline.CleanupStagedCaptures(ctx, stagedCaptures)
+	} else {
+		s.Pipeline.RemoveRedundantBlobKeys(ctx, redundantBlobKeys)
+	}
 	if err != nil && detectedDrift != nil && allowDegrade {
 		// Record drift diagnosis and degraded connector status in a SEPARATE
 		// committed transaction after the ingestion transaction rolls back,
@@ -1402,7 +1678,7 @@ func compactDriftSample(drift *pipeline.DriftDiagnosis) *pipeline.DriftDiagnosis
 	return &cp
 }
 
-func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map[string]any, authProfile string, schema contract.OutputSchema, allowEmpty bool) (trialOutcome, error) {
+func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map[string]any, authProfile string, schema contract.OutputSchema, allowEmpty bool, targetURL string, seed *acquisition.Response) (trialOutcome, error) {
 	started := time.Now()
 	var nextCursor any
 	cp := &engine.CheckpointHooks{
@@ -1412,8 +1688,13 @@ func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map
 		},
 	}
 	fetchWithProbeCache := func(fctx context.Context, req fetchgov.FetchRequest) (acquisition.Response, error) {
-		if (req.Method == "" || strings.EqualFold(req.Method, http.MethodGet)) && len(req.Headers) == 0 && s.Prober != nil {
-			if cached, ok := s.Prober.LookupRecent(req.URL, req.AuthProfile); ok {
+		if (req.Method == "" || strings.EqualFold(req.Method, http.MethodGet)) && len(req.Headers) == 0 && req.Body == "" && s.Prober != nil {
+			if seed != nil && req.URL == targetURL {
+				cached := *seed
+				cached.Receipt.ReusedSnapshot = true
+				return cached, nil
+			}
+			if cached, ok := s.Prober.LookupRecent(req.URL, req.AuthProfile); seed == nil && ok {
 				cached.Receipt.ReusedSnapshot = true
 				return cached, nil
 			}
@@ -1434,7 +1715,7 @@ func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map
 		trialSchema.MinRows = 1
 	}
 	if drift := pipeline.CheckSilentDrift(rows, trialSchema, evidence, allowEmpty); drift != nil {
-		return trialOutcome{Drift: compactDriftSample(drift)}, fmt.Errorf("%s: %s", drift.Code, drift.Reason)
+		return trialOutcome{Drift: compactDriftSample(drift), Evidence: evidence}, fmt.Errorf("%s: %s", drift.Code, drift.Reason)
 	}
 	return trialOutcome{
 		Rows:       rows,
@@ -1444,13 +1725,29 @@ func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map
 	}, nil
 }
 
-func (s *Service) validateLuaTrial(ctx context.Context, targetURL, code string, params map[string]any, authProfile string, schema contract.OutputSchema, allowEmpty bool) (trialOutcome, error) {
+func (s *Service) validateLuaTrial(ctx context.Context, targetURL, code string, params map[string]any, authProfile string, schema contract.OutputSchema, allowEmpty bool, seed *acquisition.Response, primary bool) (trialOutcome, error) {
 	started := time.Now()
 	var seedSnaps map[string]acquisition.Response
-	if s.Prober != nil {
-		if cached, ok := s.Prober.LookupRecent(targetURL, authProfile); ok && cached.Receipt.SnapshotKey != "" {
-			cached.Receipt.ReusedSnapshot = true
-			seedSnaps = map[string]acquisition.Response{cached.Receipt.SnapshotKey: cached}
+	if seed == nil && s.Prober != nil && !primary {
+		if cached, ok := s.Prober.LookupRecent(targetURL, authProfile); ok {
+			seed = &cached
+		}
+	}
+	if seed != nil && seed.Receipt.SnapshotKey != "" {
+		cached := *seed
+		if primary {
+			cached = forLuaResponse(cached)
+		}
+		cached.Receipt.ReusedSnapshot = true
+		seedSnaps = map[string]acquisition.Response{cached.Receipt.SnapshotKey: cached}
+	}
+	luaTimeout := 20 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem > 0 {
+			if rem > 30*time.Second {
+				rem = 30 * time.Second
+			}
+			luaTimeout = rem
 		}
 	}
 	req := programrunner.Request{
@@ -1461,7 +1758,7 @@ func (s *Service) validateLuaTrial(ctx context.Context, targetURL, code string, 
 			AllowPartialItems: false,
 		},
 		Limits: engine.ProgramLimits{
-			Timeout:        20 * time.Second,
+			Timeout:        luaTimeout,
 			MaxRequests:    10,
 			MaxBytes:       int64(fetchgov.DefaultMaxBodyBytes),
 			MaxItems:       200,
@@ -1471,9 +1768,23 @@ func (s *Service) validateLuaTrial(ctx context.Context, targetURL, code string, 
 		RespectRobots: s.Cfg.RespectRobots,
 		Snapshots:     seedSnaps,
 	}
+	if primary {
+		if seed == nil {
+			fetched, err := s.fetchPrimaryLuaResponse(ctx, targetURL, authProfile)
+			if err != nil {
+				return trialOutcome{}, err
+			}
+			seed = &fetched
+		}
+		saved := forLuaResponse(*seed)
+		req.Program.SavedResponse = &saved
+		req.Program.StopAfterCheckpoint = true
+	}
 	var result engine.ProgramResult
 	var err error
-	if s.Runner != nil {
+	if s.Cfg.ExecuteLua != nil {
+		result, err = s.Cfg.ExecuteLua(ctx, req, nil)
+	} else if s.Runner != nil {
 		runCtx := ctx
 		if len(seedSnaps) > 0 {
 			if sharedCtx, cleanup, sErr := s.Runner.ShareSnapshots(ctx, seedSnaps); sErr == nil && cleanup != nil {
@@ -1490,14 +1801,23 @@ func (s *Service) validateLuaTrial(ctx context.Context, targetURL, code string, 
 		}
 	}
 	if err != nil {
-		return trialOutcome{}, err
+		evidence := result.SourceEvidence
+		if len(evidence) == 0 && seed != nil {
+			evidence = []acquisition.Response{*seed}
+		}
+		return trialOutcome{Evidence: evidence}, err
 	}
 	rows := extractItemsSlice(result.Collection)
 	if len(rows) == 0 && len(result.CheckpointedItems) > 0 {
 		rows = result.CheckpointedItems
 	}
-	if drift := pipeline.CheckSilentDrift(rows, schema, result.SourceEvidence, allowEmpty); drift != nil {
-		return trialOutcome{Drift: compactDriftSample(drift)}, fmt.Errorf("%s: %s", drift.Code, drift.Reason)
+	normalizeLuaProvenance(rows, result.SourceEvidence, targetURL, primary)
+	trialSchema := schema
+	if primary && result.FinalCheckpoint != nil && trialSchema.MinRows > 1 {
+		trialSchema.MinRows = 1
+	}
+	if drift := pipeline.CheckSilentDrift(rows, trialSchema, result.SourceEvidence, allowEmpty); drift != nil {
+		return trialOutcome{Drift: compactDriftSample(drift), Evidence: result.SourceEvidence}, fmt.Errorf("%s: %s", drift.Code, drift.Reason)
 	}
 	return trialOutcome{
 		Rows:       rows,
@@ -1519,9 +1839,21 @@ func (s *Service) runSandboxedLua(ctx context.Context, t taskmodel.CrawlTask, ve
 		RespectRobots: s.Cfg.RespectRobots,
 		HasCheckpoint: cp != nil,
 	}
+	if ver.PrimaryResponse && t.CheckpointJSON == "" {
+		primary, err := s.fetchPrimaryLuaResponse(ctx, t.URL, ver.AuthProfileRef)
+		if err != nil {
+			return nil, nil, err
+		}
+		req.Program.SavedResponse = &primary
+		if primary.Receipt.SnapshotKey != "" {
+			req.Snapshots = map[string]acquisition.Response{primary.Receipt.SnapshotKey: primary}
+		}
+	}
 	var result engine.ProgramResult
 	var err error
-	if s.Runner != nil {
+	if s.Cfg.ExecuteLua != nil {
+		result, err = s.Cfg.ExecuteLua(ctx, req, cp)
+	} else if s.Runner != nil {
 		if s.Cfg.CheckpointBaseURL != "" && cp != nil {
 			cbToken := contract.RandomToken()
 			unregister := s.Hub.Register(strconv.FormatUint(t.ID, 10), cbToken, cp)
@@ -1540,7 +1872,86 @@ func (s *Service) runSandboxedLua(ctx context.Context, t taskmodel.CrawlTask, ve
 	if err != nil {
 		return nil, result.SourceEvidence, err
 	}
-	return extractItemsSlice(result.Collection), result.SourceEvidence, nil
+	rows := extractItemsSlice(result.Collection)
+	normalizeLuaProvenance(rows, result.SourceEvidence, t.URL, ver.PrimaryResponse)
+	return rows, result.SourceEvidence, nil
+}
+
+// normalizeLuaProvenance binds rows produced by a lua_sandbox script to the
+// script's fetched response URL when a pre-fetched primary response (SavedResponse)
+// was unused and the script itself fetched exactly one distinct 2xx endpoint.
+// Multi-endpoint scripts that omit _evidence_url remain unmatched rather than guessing.
+func normalizeLuaProvenance(rows []map[string]any, evidence []acquisition.Response, primaryURL string, primary bool) {
+	if len(rows) == 0 || len(evidence) <= 1 {
+		return
+	}
+	urlSet := make(map[string]bool, len(evidence)*2)
+	scriptURLs := make(map[string]bool)
+	var singleScriptURL string
+	startIdx := 0
+	if primary {
+		startIdx = 1
+	}
+	for i, ev := range evidence {
+		if ev.Body == "" {
+			continue
+		}
+		for _, u := range []string{ev.Receipt.URL, ev.Receipt.RequestedURL} {
+			u = strings.TrimSpace(u)
+			if u == "" {
+				continue
+			}
+			urlSet[u] = true
+			urlSet[strings.TrimRight(u, "/")] = true
+		}
+		if i >= startIdx && ev.Receipt.Status >= 200 && ev.Receipt.Status < 300 {
+			cand := strings.TrimSpace(ev.Receipt.URL)
+			if cand == "" {
+				cand = strings.TrimSpace(ev.Receipt.RequestedURL)
+			}
+			if cand != "" {
+				norm := strings.TrimRight(cand, "/")
+				if !scriptURLs[norm] {
+					scriptURLs[norm] = true
+					singleScriptURL = cand
+				}
+			}
+		}
+	}
+	if len(scriptURLs) != 1 || singleScriptURL == "" {
+		return
+	}
+	primaryTrim := strings.TrimRight(strings.TrimSpace(primaryURL), "/")
+	for _, row := range rows {
+		if ev, ok := row["_evidence_url"].(string); ok && strings.TrimSpace(ev) != "" {
+			continue
+		}
+		if src, ok := row["source_url"].(string); ok {
+			trimmed := strings.TrimRight(strings.TrimSpace(src), "/")
+			if trimmed != "" && (urlSet[trimmed] || (primaryTrim != "" && trimmed == primaryTrim)) {
+				continue
+			}
+		}
+		row["_evidence_url"] = singleScriptURL
+	}
+}
+
+func (s *Service) fetchPrimaryLuaResponse(ctx context.Context, targetURL, profile string) (acquisition.Response, error) {
+	resp, err := s.SafeClient.Fetch(ctx, fetchgov.FetchRequest{URL: targetURL, AuthProfile: profile, Stateless: true})
+	if err != nil {
+		return acquisition.Response{}, err
+	}
+	if resp.Receipt.Status < 200 || resp.Receipt.Status >= 300 {
+		return acquisition.Response{}, fmt.Errorf("source HTTP status %d", resp.Receipt.Status)
+	}
+	return forLuaResponse(resp), nil
+}
+
+func forLuaResponse(resp acquisition.Response) acquisition.Response {
+	resp.Receipt.Headers = resp.Receipt.DiagnosticHeaders()
+	resp.Receipt.Cookies = nil
+	resp.Receipt.SetCookieNames = nil
+	return resp
 }
 
 // StartHotCanaryMonitor periodically checks recently used active connectors without probing stale ones.
@@ -1577,6 +1988,49 @@ func (s *Service) StartHotCanaryMonitor(ctx context.Context, interval, maxInacti
 	}()
 }
 
+func canaryBatchSize() int {
+	if raw := strings.TrimSpace(os.Getenv("GORELAY_CANARY_BATCH_SIZE")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > 500 {
+				return 500
+			}
+			return n
+		}
+	}
+	return 50
+}
+
+func isSensitiveParamKey(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	for _, kw := range []string{"password", "passwd", "secret", "token", "auth", "cookie", "credential", "api_key", "apikey"} {
+		if strings.Contains(lk, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeStorableParamsJSON(params map[string]any) string {
+	if len(params) == 0 {
+		return ""
+	}
+	clean := make(map[string]any, len(params))
+	for k, v := range params {
+		if isSensitiveParamKey(k) {
+			continue
+		}
+		clean[k] = v
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
 func (s *Service) ProbeHotConnectorsOnce(ctx context.Context, maxInactive, staleAfter time.Duration) error {
 	now := time.Now().UTC()
 	activeCutoff := now.Add(-maxInactive)
@@ -1584,17 +2038,77 @@ func (s *Service) ProbeHotConnectorsOnce(ctx context.Context, maxInactive, stale
 	var hot []Connector
 	if err := s.DB.WithContext(ctx).
 		Where("status = ? AND last_used_at >= ? AND (last_verified_at IS NULL OR last_verified_at < ?)", StatusActive, activeCutoff, verifyCutoff).
-		Limit(10).Find(&hot).Error; err != nil {
+		Order("CASE WHEN last_verified_at IS NULL THEN 0 ELSE 1 END ASC, last_verified_at ASC, source_id ASC").
+		Limit(canaryBatchSize()).
+		Find(&hot).Error; err != nil {
 		return err
 	}
 	for _, c := range hot {
-		_, _ = s.RunConnector(ctx, RunConnectorInput{
+		checkedAt := time.Now().UTC()
+		var params map[string]any
+		if strings.TrimSpace(c.LastParamsJSON) != "" {
+			_ = json.Unmarshal([]byte(c.LastParamsJSON), &params)
+		}
+		if params == nil {
+			params = map[string]any{}
+		}
+		ver, verErr := s.getVersionInput(ctx, c.SourceID, c.ActiveVersion)
+		if verErr != nil {
+			_ = s.DB.WithContext(ctx).Create(&CanaryCheckRun{
+				SourceID:   c.SourceID,
+				Status:     CanaryStatusFailed,
+				ParamsJSON: c.LastParamsJSON,
+				Error:      verErr.Error(),
+				CheckedAt:  checkedAt,
+			}).Error
+			continue
+		}
+		if valErr := contract.ValidateParameters(ver.schema, params); valErr != nil {
+			_ = s.DB.WithContext(ctx).Create(&CanaryCheckRun{
+				SourceID:   c.SourceID,
+				Status:     CanaryStatusSkippedMissingParams,
+				ParamsJSON: c.LastParamsJSON,
+				Error:      valErr.Error(),
+				CheckedAt:  checkedAt,
+			}).Error
+			continue
+		}
+		res, runErr := s.RunConnector(ctx, RunConnectorInput{
 			SourceID:     c.SourceID,
+			Params:       params,
 			ForceRefresh: true,
 			WaitMS:       0,
 		}, "")
+		runRow := CanaryCheckRun{
+			SourceID:   c.SourceID,
+			ParamsJSON: c.LastParamsJSON,
+			CheckedAt:  checkedAt,
+		}
+		if runErr != nil {
+			runRow.Status = CanaryStatusFailed
+			runRow.Error = runErr.Error()
+		} else {
+			runRow.Status = CanaryStatusTriggered
+			runRow.JobID = res.JobID
+		}
+		_ = s.DB.WithContext(ctx).Create(&runRow).Error
 	}
 	return nil
+}
+
+func (s *Service) ListCanaryRuns(ctx context.Context, sourceID string, limit int) ([]CanaryCheckRun, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	q := s.DB.WithContext(ctx).Model(&CanaryCheckRun{})
+	if sid := strings.TrimSpace(sourceID); sid != "" {
+		q = q.Where("source_id = ?", sid)
+	}
+	var runs []CanaryCheckRun
+	if err := q.Order("id DESC").Limit(limit).Find(&runs).Error; err != nil {
+		return nil, err
+	}
+	return runs, nil
 }
 
 func extractItemsSlice(collection map[string]any) []map[string]any {
@@ -1623,4 +2137,44 @@ func chooseNonEmpty(preferred, fallback string) string {
 		return preferred
 	}
 	return fallback
+}
+
+// withOptionalSchemaDefaults supplies empty string values during template
+// expansion for parameters explicitly declared as optional in input_schema,
+// while leaving undeclared or required missing placeholders unresolved to fail fast.
+func withOptionalSchemaDefaults(inputSchemaJSON string, params map[string]any) map[string]any {
+	if strings.TrimSpace(inputSchemaJSON) == "" {
+		return params
+	}
+	var schema struct {
+		Properties map[string]any `json:"properties"`
+		Required   []string       `json:"required"`
+	}
+	if err := json.Unmarshal([]byte(inputSchemaJSON), &schema); err != nil || len(schema.Properties) == 0 {
+		return params
+	}
+	reqSet := make(map[string]bool, len(schema.Required))
+	for _, r := range schema.Required {
+		reqSet[r] = true
+	}
+	var out map[string]any
+	for name := range schema.Properties {
+		if reqSet[name] {
+			continue
+		}
+		if _, exists := params[name]; exists {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]any, len(params)+len(schema.Properties))
+			for k, v := range params {
+				out[k] = v
+			}
+		}
+		out[name] = ""
+	}
+	if out == nil {
+		return params
+	}
+	return out
 }

@@ -1,0 +1,138 @@
+x-logging: &bounded-logging
+  driver: json-file
+  options: {max-size: "10m", max-file: "3"}
+
+services:
+  mysql:
+    image: mysql:8.4
+    logging: *bounded-logging
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: gorelay
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+  redis:
+    image: redis:7.4-alpine
+    logging: *bounded-logging
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - redis-data:/data
+
+  lua-runner:
+    image: gorelay-runner:${GORELAY_IMAGE_TAG:-local}
+    logging: *bounded-logging
+    build:
+      context: .
+      dockerfile: Dockerfile.runner
+    environment:
+      GORELAY_RUNNER_TOKEN: ${GORELAY_RUNNER_TOKEN:?Set GORELAY_RUNNER_TOKEN in .env}
+      GORELAY_RESPECT_ROBOTS: ${GORELAY_RESPECT_ROBOTS:-true}
+      GORELAY_ACQUISITION_PROXY: ${GORELAY_ACQUISITION_PROXY:-}
+      GORELAY_AUTH_PROFILES_JSON: ${GORELAY_AUTH_PROFILES_JSON:-}
+      GORELAY_BROWSER_CDP_URL: ${GORELAY_BROWSER_CDP_URL:-}
+      GORELAY_BROWSER_CDP_TOKEN: ${GORELAY_BROWSER_CDP_TOKEN:-}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 192m
+    pids_limit: 32
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8091/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    image: gorelay-legacy:${GORELAY_IMAGE_TAG:-local}
+    logging: *bounded-logging
+    build:
+      context: .
+      target: legacy-runtime
+    command: ["/app/gorelay", "--role=app"]
+    environment:
+      GIN_MODE: release
+      GORELAY_MYSQL_DSN: root:${MYSQL_ROOT_PASSWORD}@tcp(mysql:3306)/gorelay?charset=utf8mb4&parseTime=True&loc=UTC
+      GORELAY_REDIS_ADDR: redis:6379
+      GORELAY_REDIS_STREAM: gorelay:tasks
+      GORELAY_REDIS_CONSUMER_GROUP: gorelay-workers
+      GORELAY_ADMIN_TOKEN: ${GORELAY_ADMIN_TOKEN:-}
+      GORELAY_RUNNER_URL: http://lua-runner:8091
+      GORELAY_RUNNER_TOKEN: ${GORELAY_RUNNER_TOKEN:?Set GORELAY_RUNNER_TOKEN in .env}
+      GORELAY_AUTH_PROFILES_JSON: ${GORELAY_AUTH_PROFILES_JSON:-}
+      GORELAY_SNAPSHOT_DIR: /app/data/snapshots
+    volumes:
+      - snapshot-data:/app/data/snapshots
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      lua-runner: {condition: service_healthy}
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  publisher:
+    image: gorelay-legacy:${GORELAY_IMAGE_TAG:-local}
+    logging: *bounded-logging
+    build:
+      context: .
+      target: legacy-runtime
+    command: ["/app/publisher"]
+    environment:
+      GORELAY_MYSQL_DSN: root:${MYSQL_ROOT_PASSWORD}@tcp(mysql:3306)/gorelay?charset=utf8mb4&parseTime=True&loc=UTC
+      GORELAY_REDIS_ADDR: redis:6379
+      GORELAY_REDIS_STREAM: gorelay:tasks
+      GORELAY_REDIS_CONSUMER_GROUP: gorelay-workers
+    depends_on:
+      app: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
+  worker:
+    image: gorelay-legacy:${GORELAY_IMAGE_TAG:-local}
+    logging: *bounded-logging
+    build:
+      context: .
+      target: legacy-runtime
+    command: ["/app/worker"]
+    environment:
+      GORELAY_MYSQL_DSN: root:${MYSQL_ROOT_PASSWORD}@tcp(mysql:3306)/gorelay?charset=utf8mb4&parseTime=True&loc=UTC
+      GORELAY_REDIS_ADDR: redis:6379
+      GORELAY_REDIS_STREAM: gorelay:tasks
+      GORELAY_REDIS_CONSUMER_GROUP: gorelay-workers
+      GORELAY_ENGINE_WORKER_COUNT: ${WORKERS:-8}
+      GORELAY_RUNNER_URL: http://lua-runner:8091
+      GORELAY_RUNNER_TOKEN: ${GORELAY_RUNNER_TOKEN:?Set GORELAY_RUNNER_TOKEN in .env}
+      GORELAY_AUTH_PROFILES_JSON: ${GORELAY_AUTH_PROFILES_JSON:-}
+      GORELAY_CHECKPOINT_LISTEN: :8092
+      GORELAY_EXTERNAL_PUBLISHER: "true"
+      GORELAY_CHECKPOINT_BASE_URL: http://worker:8092
+      GORELAY_SNAPSHOT_DIR: /app/data/snapshots
+    volumes:
+      - snapshot-data:/app/data/snapshots
+    depends_on:
+      app: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      lua-runner: {condition: service_healthy}
+    restart: unless-stopped
+
+volumes:
+  mysql-data:
+  redis-data:
+  snapshot-data:

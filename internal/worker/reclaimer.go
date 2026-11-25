@@ -52,6 +52,12 @@ func (reclaimer *Reclaimer) Run(ctx context.Context) error {
 					return ctx.Err()
 				}
 				if err != nil && !errors.Is(err, redis.Nil) {
+					if reclaimer.config.DurableDispatch {
+						if !redis.HasErrorPrefix(err, "NOGROUP") {
+							log.Printf("retrying pending stream %s: %v", reclaimer.config.Stream, err)
+						}
+						break
+					}
 					return fmt.Errorf("claim pending messages: %w", err)
 				}
 				for _, message := range messages {

@@ -121,32 +121,55 @@ type NetworkAPICapture struct {
 	SetsCookie     bool              `json:"sets_cookie,omitempty"`
 	RequestBody    string            `json:"request_body,omitempty"`
 	ResponseSchema map[string]string `json:"response_json_paths,omitempty"`
+	SampleRow      map[string]any    `json:"sample_row,omitempty"`
 }
 type Response struct {
-	Body    string  `json:"body"`
-	Receipt Receipt `json:"receipt"`
+	Body         string  `json:"body"`
+	Receipt      Receipt `json:"receipt"`
+	OriginalBody []byte  `json:"original_body,omitempty"` // Present only when charset normalization changed the bytes.
 }
+
+func (r Response) ArchiveBody() string {
+	if r.OriginalBody != nil {
+		return string(r.OriginalBody)
+	}
+	return r.Body
+}
+
+func (r *Response) SetHTTPBody(body []byte) {
+	r.Body = DecodeResponseText(body, r.Receipt.Headers["content-type"])
+	r.OriginalBody = nil
+	if !bytes.Equal(body, []byte(r.Body)) {
+		r.OriginalBody = body
+	}
+}
+
 type Stats struct {
 	Requests int   `json:"requests"`
 	Bytes    int64 `json:"bytes"`
 }
 type RequestOptions struct {
-	Method  string
-	URL     string
-	Headers map[string]string
-	Body    string
+	Method      string
+	URL         string
+	Headers     map[string]string
+	Body        string
+	Stateless   bool             // Do not read or update the shared cookie jar.
+	Credentials *CredentialScope `json:"-"`
 }
 type FetchFunc func(context.Context, string, string) (Response, error)
 
 type PublicFetcher struct {
-	policy    Policy
-	client    *http.Client
-	transport *http.Transport
-	lookupIP  func(context.Context, string, string) ([]net.IP, error)
-	dial      func(context.Context, string, string) (net.Conn, error)
-	proxyURL  *url.URL
-	mu        sync.Mutex
-	stats     Stats
+	policy        Policy
+	client        *http.Client
+	transport     *http.Transport
+	lookupIP      func(context.Context, string, string) ([]net.IP, error)
+	dial          func(context.Context, string, string) (net.Conn, error)
+	proxyURL      *url.URL
+	dohEndpoints  []string
+	dohHTTPClient *http.Client
+	dohCache      map[string]dohCacheEntry
+	mu            sync.Mutex
+	stats         Stats
 }
 
 func NewPublicFetcher(policy Policy) (*PublicFetcher, error) {
@@ -184,8 +207,17 @@ func (f *PublicFetcher) Stats() Stats { f.mu.Lock(); defer f.mu.Unlock(); return
 
 var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("2001:db8::/32"),
+	// IPv6 transition prefixes that can embed private/loopback IPv4 targets.
+	netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("2001::/32"),
+}
+
+// DialPublic connects only to verified public addresses. It uses the process's
+// acquisition proxy when configured by the operator.
+func (f *PublicFetcher) DialPublic(ctx context.Context, network, addr string) (net.Conn, error) {
+	return f.publicDial(ctx, network, addr)
 }
 
 func isPublicIP(ip net.IP) bool {
@@ -203,6 +235,11 @@ func isPublicIP(ip net.IP) bool {
 		}
 	}
 	return true
+}
+
+// CheckPublicURL validates that u is an HTTP(S) URL with a public host and no userinfo.
+func CheckPublicURL(u *url.URL) error {
+	return checkPublicURL(u)
 }
 
 func checkPublicURL(u *url.URL) error {
@@ -468,7 +505,7 @@ func (f *PublicFetcher) fetchOnce(ctx context.Context, method, rawURL string) (R
 
 const defaultBrowserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
-func decodeResponseUTF8(body []byte, contentType string) string {
+func DecodeResponseText(body []byte, contentType string) string {
 	encoding, name, certain := charset.DetermineEncoding(body, contentType)
 	if !utf8.Valid(body) || certain || (strings.Contains(strings.ToLower(contentType), "html") && name != "utf-8") {
 		reader, decodeErr := charset.NewReader(bytes.NewReader(body), contentType)
@@ -543,7 +580,21 @@ func (f *PublicFetcher) fetchWithOptions(ctx context.Context, opts RequestOption
 		return out, err
 	}
 	snapshotKey := f.snapshotKey(req)
-	resp, err := f.client.Do(req)
+	client := f.client
+	if opts.Stateless || opts.Credentials != nil {
+		stateless := *client
+		stateless.Jar = nil
+		if scope := opts.Credentials; scope != nil {
+			stateless.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+				if err := scope.guardRedirect(req, via); err != nil {
+					return err
+				}
+				return f.client.CheckRedirect(req, via)
+			}
+		}
+		client = &stateless
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return out, err
 	}
@@ -586,6 +637,6 @@ func (f *PublicFetcher) fetchWithOptions(ctx context.Context, opts RequestOption
 	if strictStatus && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		return out, fmt.Errorf("source HTTP status %d", resp.StatusCode)
 	}
-	out.Body = decodeResponseUTF8(body, resp.Header.Get("Content-Type"))
+	out.SetHTTPBody(body)
 	return out, nil
 }

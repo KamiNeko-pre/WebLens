@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/time/rate"
 	"gorelay/internal/acquisition"
@@ -18,7 +21,8 @@ type domainState struct {
 	limiter       *rate.Limiter
 	crawlDelay    time.Duration
 	failures      int
-	openUntil     time.Time
+	openUntil     time.Time // global host circuit (429 / Retry-After / browser block)
+	httpOpenUntil time.Time // plain-HTTP-only circuit (HTTP 403 / non-429 challenge)
 	lastErrorCode string
 }
 
@@ -90,10 +94,21 @@ func (g *DomainGovernor) stateLocked(host string, crawlDelay time.Duration) *dom
 }
 
 func (g *DomainGovernor) AllowAndWait(ctx context.Context, host string, crawlDelay time.Duration) error {
+	return g.allowAndWait(ctx, host, crawlDelay, false)
+}
+
+// AllowAndWaitBrowser checks global rate-limit/429 and browser circuits without
+// letting a plain-HTTP-only 403/UA block prevent immediate browser escalation.
+func (g *DomainGovernor) AllowAndWaitBrowser(ctx context.Context, host string) error {
+	return g.allowAndWait(ctx, host, 0, true)
+}
+
+func (g *DomainGovernor) allowAndWait(ctx context.Context, host string, crawlDelay time.Duration, browserMode bool) error {
 	now := g.now()
 	g.mu.Lock()
 	st := g.stateLocked(host, crawlDelay)
 	openUntil := st.openUntil
+	httpOpenUntil := st.httpOpenUntil
 	reason := st.lastErrorCode
 	limiter := st.limiter
 	g.mu.Unlock()
@@ -106,6 +121,18 @@ func (g *DomainGovernor) AllowAndWait(ctx context.Context, host string, crawlDel
 		return &GovernanceError{
 			Code:          ErrCodeCircuitOpen,
 			Message:       fmt.Sprintf("circuit open for %s after %s", host, reason),
+			Host:          host,
+			RetryAfterSec: sec,
+		}
+	}
+	if !browserMode && now.Before(httpOpenUntil) {
+		sec := int(math.Ceil(httpOpenUntil.Sub(now).Seconds()))
+		if sec < 1 {
+			sec = 1
+		}
+		return &GovernanceError{
+			Code:          ErrCodeCircuitOpen,
+			Message:       fmt.Sprintf("plain HTTP circuit open for %s after %s; retry with use_browser=\"always\" or wait %ds", host, reason, sec),
 			Host:          host,
 			RetryAfterSec: sec,
 		}
@@ -135,11 +162,22 @@ func (g *DomainGovernor) RecordSuccess(host string) {
 	if st, ok := g.hosts[strings.ToLower(strings.TrimSpace(host))]; ok {
 		st.failures = 0
 		st.openUntil = time.Time{}
+		st.httpOpenUntil = time.Time{}
 		st.lastErrorCode = ""
 	}
 }
 
 func (g *DomainGovernor) RecordBlock(host string, ge *GovernanceError) {
+	g.recordBlock(host, ge, false)
+}
+
+// RecordBrowserBlock trips the global host circuit when headless rendering
+// itself is challenged or blocked, preventing repeated browser retries.
+func (g *DomainGovernor) RecordBrowserBlock(host string, ge *GovernanceError) {
+	g.recordBlock(host, ge, true)
+}
+
+func (g *DomainGovernor) recordBlock(host string, ge *GovernanceError, browserMode bool) {
 	if ge == nil {
 		return
 	}
@@ -157,11 +195,25 @@ func (g *DomainGovernor) RecordBlock(host string, ge *GovernanceError) {
 		if d := time.Duration(ge.RetryAfterSec) * time.Second; d > wait {
 			wait = d
 		}
-		st.openUntil = now.Add(wait)
+		// Rate limits (429 / Retry-After) and browser-level blocks apply globally.
+		// Plain-HTTP-only 403/UA challenges trip httpOpenUntil so callers can
+		// escalate immediately to use_browser="always" without waiting 60s.
+		if browserMode || ge.Code == ErrCodeRateLimited || ge.RetryAfterSec > 0 {
+			st.openUntil = now.Add(wait)
+		} else {
+			st.httpOpenUntil = now.Add(wait)
+		}
 	}
 }
 
 func ValidateContentType(contentType string) error {
+	return ValidateContentTypeWithBody(contentType, "")
+}
+
+// ValidateContentTypeWithBody enforces the text/structured-document boundary
+// while tolerating mislabeled application/octet-stream feeds/HTML whose prefix
+// is valid UTF-8 XML/HTML text.
+func ValidateContentTypeWithBody(contentType, body string) error {
 	ct := strings.ToLower(strings.TrimSpace(contentType))
 	if ct == "" {
 		return nil
@@ -177,10 +229,29 @@ func ValidateContentType(contentType string) error {
 		media == "application/xhtml+xml" {
 		return nil
 	}
+	if media == "application/octet-stream" && looksLikeUTF8MarkupFeed(body) {
+		return nil
+	}
 	return &GovernanceError{
 		Code:    ErrCodeContentTypeRejected,
-		Message: fmt.Sprintf("unsupported non-text content-type %q", media),
+		Message: fmt.Sprintf("unsupported non-text content-type %q (supported: HTML, JSON, RSS/Atom XML, and plain text)", media),
 	}
+}
+
+func looksLikeUTF8MarkupFeed(body string) bool {
+	if body == "" {
+		return false
+	}
+	prefix := body[:min(len(body), 512)]
+	if !utf8.ValidString(prefix) {
+		return false
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(prefix, "\xef\xbb\xbf")))
+	return strings.HasPrefix(trimmed, "<?xml") ||
+		strings.HasPrefix(trimmed, "<rss") ||
+		strings.HasPrefix(trimmed, "<feed") ||
+		strings.HasPrefix(trimmed, "<!doctype html") ||
+		strings.HasPrefix(trimmed, "<html")
 }
 
 func ClassifyResponse(resp acquisition.Response, host string) *GovernanceError {
@@ -250,11 +321,71 @@ func hasChallengeHeaders(hdrs map[string]string) bool {
 	return false
 }
 
-func looksLikeChallengeBody(body string) bool {
-	prefix := strings.ToLower(body)
-	if len(prefix) > 8192 {
-		prefix = prefix[:8192]
+func IsCaptchaHTML(contentType, body string) bool {
+	return (contentType == "" || strings.Contains(strings.ToLower(contentType), "html")) && looksLikeChallengeBody(body)
+}
+
+var (
+	reStripScriptStyle = regexp.MustCompile(`(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>`)
+	reStripHTMLTags    = regexp.MustCompile(`(?s)<[^>]+>`)
+	gateCallbackParams = map[string]bool{
+		"callback":     true,
+		"callbackurl":  true,
+		"return":       true,
+		"returnurl":    true,
+		"redirect":     true,
+		"redirect_uri": true,
+		"redirect_url": true,
+		"next":         true,
+		"continue":     true,
+		"goto":         true,
+		"returl":       true,
+		"backurl":      true,
+		"service":      true,
 	}
+)
+
+// DetectAccessGate inspects generic HTTP/HTML structural signals to distinguish
+// real content pages from anti-bot challenges or auth/security redirect gates.
+// It relies solely on protocol/DOM invariants without site-specific rules.
+func DetectAccessGate(requestedURL, finalURL, contentType, body string) (string, bool) {
+	if IsCaptchaHTML(contentType, body) {
+		return "anti-bot or captcha challenge markers detected in response body", true
+	}
+	if contentType != "" && !strings.Contains(strings.ToLower(contentType), "html") {
+		return "", false
+	}
+	reqU, err1 := url.Parse(strings.TrimSpace(requestedURL))
+	finU, err2 := url.Parse(strings.TrimSpace(finalURL))
+	if err1 != nil || err2 != nil || reqU.Hostname() == "" || finU.Hostname() == "" {
+		return "", false
+	}
+	reqPath := strings.TrimRight(reqU.Path, "/")
+	finPath := strings.TrimRight(finU.Path, "/")
+	if reqPath == finPath {
+		return "", false
+	}
+	hasCallbackParam := false
+	for k := range finU.Query() {
+		if gateCallbackParams[strings.ToLower(strings.TrimSpace(k))] {
+			hasCallbackParam = true
+			break
+		}
+	}
+	if !hasCallbackParam {
+		return "", false
+	}
+	cleaned := reStripScriptStyle.ReplaceAllString(body, " ")
+	cleaned = reStripHTMLTags.ReplaceAllString(cleaned, " ")
+	visible := strings.Join(strings.Fields(cleaned), " ")
+	if utf8.RuneCountInString(visible) < 240 {
+		return "redirected from requested path to a verification or login gate carrying a callback parameter (" + finU.Path + ")", true
+	}
+	return "", false
+}
+
+func looksLikeChallengeBody(body string) bool {
+	prefix := strings.ToLower(body[:min(len(body), 8192)])
 	markers := []string{
 		"cf-browser-verification",
 		"attention required! | cloudflare",

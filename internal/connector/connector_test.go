@@ -294,7 +294,7 @@ func TestTrialOutcomeSingleFetchAndMultiPageResume(t *testing.T) {
 		FieldMapping: map[string]string{"id": "/id", "title": "/title"},
 		Pagination:   "none",
 	}
-	singleOutcome, err := svc.validateAPITrial(context.Background(), singleSpec, nil, "", schema, false)
+	singleOutcome, err := svc.validateAPITrial(context.Background(), singleSpec, nil, "", schema, false, "", nil)
 	if err != nil || singleOutcome.NextCursor != nil || len(singleOutcome.Rows) != 1 || hits.Load() != 1 {
 		t.Fatalf("unexpected single-page trial outcome: %+v hits=%d err=%v", singleOutcome, hits.Load(), err)
 	}
@@ -311,7 +311,7 @@ func TestTrialOutcomeSingleFetchAndMultiPageResume(t *testing.T) {
 		NextCursorPath: "/has_more",
 		MaxPages:       2,
 	}
-	multiOutcome, err := svc.validateAPITrial(context.Background(), multiSpec, nil, "", schema, false)
+	multiOutcome, err := svc.validateAPITrial(context.Background(), multiSpec, nil, "", schema, false, "", nil)
 	if err != nil || multiOutcome.NextCursor == nil || len(multiOutcome.Rows) != 1 || hits.Load() != 1 {
 		t.Fatalf("unexpected multi-page trial outcome: %+v hits=%d err=%v", multiOutcome, hits.Load(), err)
 	}
@@ -332,7 +332,7 @@ local data = json_decode(body)
 checkpoint.save({next_page = 2}, data.items)
 return true, {items = {}}
 `
-	luaOutcome, err := svc.validateLuaTrial(context.Background(), "https://api.example.com/items", luaCode, nil, "", schema, false)
+	luaOutcome, err := svc.validateLuaTrial(context.Background(), "https://api.example.com/items", luaCode, nil, "", schema, false, nil, false)
 	if err != nil || len(luaOutcome.Rows) != 1 || luaOutcome.Rows[0]["id"] != "p1" || luaOutcome.NextCursor == nil {
 		t.Fatalf("lua trial failed to capture checkpointed rows/cursor: %+v err=%v", luaOutcome, err)
 	}
@@ -956,6 +956,43 @@ func TestParameterizedDiscoveryIsolationHistoricalCSVAndEmptyResultsDB(t *testin
 	}, "http://127.0.0.1:8080")
 	if err != nil || resDefaultCity.HitType != HitCacheHit || resDefaultCity.Data == nil || resDefaultCity.Data.Total != 2 || resDefaultCity.Data.Records[0]["id"] != "job-go-1" {
 		t.Fatalf("omitting optional city polluted or missed default cache: res=%+v err=%v", resDefaultCity, err)
+	}
+
+	type refreshResult struct {
+		value ExecutionResponse
+		err   error
+	}
+	start := make(chan struct{})
+	results := make(chan refreshResult, 2)
+	for _, query := range []string{"Go", "AI"} {
+		go func() {
+			<-start
+			value, err := svc.RunConnector(t.Context(), RunConnectorInput{
+				SourceID: "job_search", Params: map[string]any{"query": query}, ForceRefresh: true, WaitMS: 2000, Query: qFilterAll,
+			}, "")
+			results <- refreshResult{value: value, err: err}
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first.err != nil || second.err != nil || first.value.JobID == 0 || first.value.JobID == second.value.JobID ||
+		first.value.Data == nil || second.value.Data == nil || len(first.value.Data.Records) != 2 || len(second.value.Data.Records) != 2 ||
+		first.value.Data.Records[0]["id"] == second.value.Data.Records[0]["id"] {
+		t.Fatalf("parallel parameters shared a job or result: first=%+v second=%+v", first, second)
+	}
+	upgraded, err := svc.DeployAndRun(t.Context(), DeployAndRunInput{
+		SourceID: "job_search", Kind: KindDiscovery, Executor: ExecutorHTTPAPI, SpecOrCode: string(specJSON),
+		InputSchema: inputSchema, OutputSchema: outSchema, Params: map[string]any{"query": "Go"}, WaitMS: 2000,
+	}, "")
+	if err != nil || upgraded.Version != 2 {
+		t.Fatalf("upgrade failed: %+v err=%v", upgraded, err)
+	}
+	upgradedAI, err := svc.RunConnector(t.Context(), RunConnectorInput{
+		SourceID: "job_search", Params: map[string]any{"query": "AI"}, FreshnessTTLSec: 3600, WaitMS: 2000, RequireJob: true, Query: qFilterAll,
+	}, "")
+	if err != nil || upgradedAI.Version != 2 || upgradedAI.HitType == HitCacheHit || upgradedAI.JobID == first.value.JobID ||
+		upgradedAI.JobID == second.value.JobID || upgradedAI.Data == nil || len(upgradedAI.Data.Records) != 2 || upgradedAI.Data.Records[0]["id"] != "job-ai-1" {
+		t.Fatalf("version two reused an old version's parameterized job: %+v err=%v", upgradedAI, err)
 	}
 
 	// 6. Legal empty result: 1st run succeeds with 0 rows; 2nd run hits 0-HTTP cache_hit; abnormal soft-block / empty body STILL blocked.

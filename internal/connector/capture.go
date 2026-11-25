@@ -1,0 +1,673 @@
+package connector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"gorelay/internal/acquisition"
+	"gorelay/internal/contract"
+	"gorelay/internal/fetchgov"
+	"gorelay/internal/pipeline"
+	"gorelay/internal/probe"
+	"gorm.io/gorm"
+)
+
+const (
+	captureCacheTTL = time.Hour
+	maxFocusHits    = 256
+)
+
+type FetchPageInput struct {
+	URL         string `json:"url,omitempty" jsonschema:"Public HTTP(S) URL. Supply either url or capture_ref."`
+	CaptureRef  string `json:"capture_ref,omitempty" jsonschema:"Use with next_offset to continue reading the same capture."`
+	Focus       string `json:"focus,omitempty" jsonschema:"Literal text to locate within the cleaned document."`
+	Offset      int    `json:"offset,omitempty" jsonschema:"UTF-8 byte offset in the cleaned document."`
+	MaxBytes    int    `json:"max_bytes,omitempty" jsonschema:"Max content bytes (default 16384, range 4–65536)."`
+	UseBrowser  string `json:"use_browser,omitempty" jsonschema:"auto, never, or always with a configured isolated browser."`
+	AuthProfile string `json:"auth_profile,omitempty" jsonschema:"Configured authentication profile; omit for anonymous capture."`
+	Refresh     bool   `json:"refresh,omitempty" jsonschema:"Fetch a new capture for this URL."`
+}
+
+type FetchPageOutput struct {
+	Content       string        `json:"content"`
+	Format        string        `json:"format"`
+	FinalURL      string        `json:"final_url,omitempty"`
+	CaptureRef    string        `json:"capture_ref"`
+	ContentSHA256 string        `json:"content_sha256"`
+	Cached        bool          `json:"cached"`
+	Offset        int           `json:"offset"`
+	FocusHits     int           `json:"focus_hits"`
+	FocusWindows  []FocusWindow `json:"focus_windows,omitempty"`
+	Truncated     bool          `json:"truncated"`
+	NextOffset    int           `json:"next_offset,omitempty"`
+	Blocked       bool          `json:"blocked,omitempty"`
+	Warnings      []string      `json:"warnings,omitempty"`
+}
+
+type FocusWindow struct {
+	Offset  int    `json:"offset"`
+	Content string `json:"content"`
+}
+
+func (s *Service) FetchPage(ctx context.Context, in FetchPageInput) (FetchPageOutput, error) {
+	profile := fetchgov.CanonicalAuthProfileID(in.AuthProfile)
+	if err := contract.AuthorizeProfile(ctx, profile); err != nil {
+		return FetchPageOutput{}, err
+	}
+	if in.UseBrowser == "always" && (!s.SafeClient.HasIsolatedBrowser() || profile != "") {
+		return FetchPageOutput{}, fmt.Errorf("browser rendering requires the configured sidecar and anonymous access")
+	}
+	if in.UseBrowser != "" && in.UseBrowser != "auto" && in.UseBrowser != "never" && in.UseBrowser != "always" {
+		return FetchPageOutput{}, fmt.Errorf("use_browser must be auto, never, or always")
+	}
+	if (in.URL == "") == (in.CaptureRef == "") || (in.CaptureRef != "" && in.Refresh) {
+		return FetchPageOutput{}, fmt.Errorf("provide either url or capture_ref, with refresh available for url")
+	}
+	if in.Offset < 0 || len(in.Focus) > 1024 {
+		return FetchPageOutput{}, fmt.Errorf("offset must be nonnegative and focus must fit 1024 bytes")
+	}
+	maxBytes := in.MaxBytes
+	if maxBytes == 0 {
+		maxBytes = 16 * 1024
+	}
+	if maxBytes < utf8.UTFMax || maxBytes > 64*1024 {
+		return FetchPageOutput{}, fmt.Errorf("max_bytes must be between 4 and 65536")
+	}
+
+	var event pipeline.CaptureEvent
+	var err error
+	var warnings []string
+	cached := true
+	if in.CaptureRef != "" {
+		event, err = s.Pipeline.Capture(ctx, profile, in.CaptureRef)
+		if _, limited := contract.CallerFromContext(ctx); limited && errors.Is(err, gorm.ErrRecordNotFound) {
+			return FetchPageOutput{}, contract.ErrForbidden
+		}
+	} else {
+		target, urlErr := captureURL(in.URL)
+		if urlErr != nil {
+			return FetchPageOutput{}, urlErr
+		}
+		target, urlErr = s.SafeClient.ScopedTarget(target, profile)
+		if urlErr != nil {
+			return FetchPageOutput{}, urlErr
+		}
+		if in.UseBrowser != "never" && profile == "" && s.SafeClient.HasIsolatedBrowser() {
+			if in.UseBrowser == "always" {
+				event, cached, err = s.capturePage(ctx, target, "", pipeline.BrowserCaptureMode, in.Refresh)
+			} else {
+				var fallbackWarn string
+				event, cached, fallbackWarn, err = s.capturePageWithFallback(ctx, target, in.Refresh)
+				if fallbackWarn != "" {
+					warnings = append(warnings, fallbackWarn)
+				}
+			}
+		} else {
+			event, cached, err = s.capturePage(ctx, target, profile, pipeline.HTTPCaptureMode, in.Refresh)
+		}
+	}
+	if err != nil {
+		return FetchPageOutput{}, err
+	}
+	if _, err := s.SafeClient.ScopedTarget(event.URL, profile); err != nil {
+		return FetchPageOutput{}, err
+	}
+	body, err := s.Pipeline.ReadCaptureBody(ctx, event)
+	if err != nil {
+		return FetchPageOutput{}, err
+	}
+	blocked := false
+	if strings.Contains(strings.ToLower(event.ContentType), "html") {
+		rawHTML := pipeline.CaptureText(body, event)
+		if gateReason, gated := fetchgov.DetectAccessGate(event.URL, event.FinalURL, event.ContentType, rawHTML); gated {
+			blocked = true
+			warnings = append(warnings, "access gate detected: "+gateReason)
+		} else if event.RenderMode == pipeline.HTTPCaptureMode && len(warnings) == 0 {
+			if _, spaShell := probe.ExtractDOMSummary(rawHTML); spaShell {
+				warnings = append(warnings, "SPA shell detected in static HTML; configure browser-sidecar with use_browser=auto/always to render dynamic content")
+			}
+		}
+	}
+	content, format := pipeline.RenderCaptureBody(body, event)
+	page, start, focusHits, windows, focusErr := selectFocusedContent(content, in.Focus, in.Offset, maxBytes)
+	if focusErr != nil {
+		return FetchPageOutput{}, focusErr
+	}
+	end := start + len(page)
+	out := FetchPageOutput{
+		Content: page, Format: format, FinalURL: event.FinalURL, CaptureRef: event.CaptureID, ContentSHA256: event.ContentSHA256,
+		Cached: cached, Offset: start, FocusHits: focusHits, FocusWindows: windows, Truncated: start > 0 || end < len(content),
+		Blocked: blocked, Warnings: warnings,
+	}
+	if end < len(content) {
+		out.NextOffset = end
+	}
+	return out, nil
+}
+
+type scoredFocusCandidate struct {
+	match []int
+	score float64
+}
+
+func selectFocusedContent(content, rawFocus string, offset, maxBytes int) (page string, start, focusHits int, windows []FocusWindow, err error) {
+	start = offset
+	width := maxBytes
+	if focus := strings.TrimSpace(rawFocus); focus != "" && offset == 0 {
+		exact := regexp.MustCompile("(?i)"+regexp.QuoteMeta(focus)).FindAllStringIndex(content, maxFocusHits)
+		var candidates []scoredFocusCandidate
+		if len(exact) > 0 {
+			focusHits = len(exact)
+			candidates = make([]scoredFocusCandidate, 0, len(exact))
+			for idx, m := range exact {
+				sc := 100.0 + float64(max(0, 10-idx))*0.1
+				sc *= tocPenaltyFactor(content, m[0], maxBytes)
+				candidates = append(candidates, scoredFocusCandidate{match: m, score: sc})
+			}
+		} else {
+			terms := extractFocusTerms(focus)
+			if len(terms) > 1 || (len(terms) == 1 && !strings.EqualFold(terms[0], focus)) {
+				candidates, focusHits = scoreMultiTermFocusBlocks(content, terms, maxBytes)
+			}
+		}
+		if len(candidates) > 0 && len(content) > maxBytes {
+			sort.SliceStable(candidates, func(i, j int) bool {
+				if candidates[i].score != candidates[j].score {
+					return candidates[i].score > candidates[j].score
+				}
+				return candidates[i].match[0] < candidates[j].match[0]
+			})
+			selected := [][]int{candidates[0].match}
+			for _, cand := range candidates[1:] {
+				farEnough := true
+				for _, prev := range selected {
+					if absInt(cand.match[0]-prev[0]) < maxBytes/2 {
+						farEnough = false
+						break
+					}
+				}
+				if farEnough && cand.match[1]-cand.match[0] <= maxBytes/3 {
+					selected = append(selected, cand.match)
+					if len(selected) == 3 {
+						break
+					}
+				}
+			}
+			if maxBytes/len(selected) >= max(utf8.UTFMax, selected[0][1]-selected[0][0]) {
+				width = maxBytes / len(selected)
+				for _, match := range selected[1:] {
+					winOffset := focusWindowStart(content, match, width)
+					windows = append(windows, FocusWindow{Offset: winOffset, Content: trimSearchContent(content[winOffset:], width)})
+				}
+			}
+			if selected[0][1] > width || selected[0][0] > width/2 {
+				start = focusWindowStart(content, selected[0], width)
+			}
+		}
+	}
+	if start > len(content) || (start < len(content) && !utf8.RuneStart(content[start])) {
+		return "", 0, 0, nil, fmt.Errorf("offset must identify a UTF-8 boundary within content")
+	}
+	return trimSearchContent(content[start:], width), start, focusHits, windows, nil
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// tocPenaltyFactor downweights short bullet/heading/link-list navigation blocks
+// so focus prefers real prose sections when a term appears in both TOC and body.
+func tocPenaltyFactor(content string, pos, windowBudget int) float64 {
+	span := min(len(content), max(256, min(windowBudget, 1024)))
+	lo := max(0, pos-span/2)
+	hi := min(len(content), pos+span/2)
+	for lo < len(content) && !utf8.RuneStart(content[lo]) {
+		lo++
+	}
+	for hi > lo && hi < len(content) && !utf8.RuneStart(content[hi]) {
+		hi--
+	}
+	snippet := content[lo:hi]
+	lines := strings.Split(snippet, "\n")
+	nonEmpty, navLike, totalRunes := 0, 0, 0
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		nonEmpty++
+		rc := utf8.RuneCountInString(line)
+		totalRunes += rc
+		if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || strings.HasPrefix(line, "#") || rc < 32 {
+			navLike++
+		}
+	}
+	if nonEmpty >= 3 && float64(navLike)/float64(nonEmpty) >= 0.65 && totalRunes/nonEmpty < 42 {
+		return 0.25
+	}
+	return 1.0
+}
+
+func extractFocusTerms(focus string) []string {
+	seen := make(map[string]bool)
+	var terms []string
+	add := func(tok string) {
+		tok = strings.ToLower(strings.TrimSpace(tok))
+		if tok == "" || seen[tok] {
+			return
+		}
+		if utf8.RuneCountInString(tok) < 2 && !hasCJK(tok) {
+			return
+		}
+		seen[tok] = true
+		terms = append(terms, tok)
+	}
+	for _, field := range strings.Fields(focus) {
+		trimmed := strings.Trim(field, ",.;:!?()[]{}\"'`")
+		if trimmed == "" {
+			continue
+		}
+		add(trimmed)
+		// Also split internal punctuation (e.g. "rate-limit" -> "rate", "limit") when not symbol-heavy like "C++".
+		if strings.ContainsAny(trimmed, "-_/|") {
+			for _, sub := range strings.FieldsFunc(trimmed, func(r rune) bool {
+				return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+			}) {
+				add(sub)
+			}
+		}
+	}
+	return terms
+}
+
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func scoreMultiTermFocusBlocks(content string, terms []string, maxBytes int) ([]scoredFocusCandidate, int) {
+	if len(terms) == 0 || content == "" {
+		return nil, 0
+	}
+	lower := strings.ToLower(content)
+	step := max(256, min(maxBytes/2, 1024))
+	blockLen := max(512, min(maxBytes, 2048))
+	var candidates []scoredFocusCandidate
+	totalHits := 0
+	for start := 0; start < len(lower); start += step {
+		s := start
+		for s < len(lower) && !utf8.RuneStart(lower[s]) {
+			s++
+		}
+		e := min(len(lower), s+blockLen)
+		for e > s && e < len(lower) && !utf8.RuneStart(lower[e]) {
+			e--
+		}
+		if s >= e {
+			break
+		}
+		chunk := lower[s:e]
+		distinct := 0
+		tfScore := 0.0
+		firstPos := -1
+		firstEnd := -1
+		for _, term := range terms {
+			idx := strings.Index(chunk, term)
+			if idx < 0 {
+				continue
+			}
+			distinct++
+			count := strings.Count(chunk, term)
+			totalHits += count
+			tfScore += float64(min(count, 4)) * 10.0
+			if firstPos < 0 || idx < firstPos {
+				firstPos = idx
+				firstEnd = idx + len(term)
+			}
+		}
+		if distinct == 0 {
+			continue
+		}
+		// Map byte offset safely back into original content slice.
+		anchorStart := min(len(content), s+firstPos)
+		for anchorStart < len(content) && !utf8.RuneStart(content[anchorStart]) {
+			anchorStart++
+		}
+		anchorEnd := min(len(content), s+firstEnd)
+		for anchorEnd > anchorStart && anchorEnd < len(content) && !utf8.RuneStart(content[anchorEnd]) {
+			anchorEnd--
+		}
+		score := (float64(distinct)*100.0 + tfScore) * tocPenaltyFactor(content, anchorStart, maxBytes)
+		candidates = append(candidates, scoredFocusCandidate{
+			match: []int{anchorStart, max(anchorStart, anchorEnd)},
+			score: score,
+		})
+		if e == len(lower) {
+			break
+		}
+	}
+	return candidates, totalHits
+}
+
+func focusWindowStart(content string, match []int, budget int) int {
+	room := max(0, budget-(match[1]-match[0]))
+	start := max(0, match[0]-min(budget/3, room))
+	for !utf8.RuneStart(content[start]) {
+		start++
+	}
+	return start
+}
+
+func captureURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", fmt.Errorf("url must be a public HTTP(S) URL without user information")
+	}
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment, u.RawFragment = "", ""
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	return u.String(), nil
+}
+
+func isHTTPBlockEscalatable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ge *fetchgov.GovernanceError
+	if errors.As(err, &ge) {
+		switch ge.Code {
+		case fetchgov.ErrCodeAuthRequired, fetchgov.ErrCodeChallengeBlocked:
+			return true
+		case fetchgov.ErrCodeCircuitOpen:
+			return ge.StatusCode == http.StatusForbidden
+		default:
+			return false
+		}
+	}
+	return strings.Contains(err.Error(), "upstream HTTP status 403")
+}
+
+func (s *Service) capturePageWithFallback(ctx context.Context, target string, refresh bool) (pipeline.CaptureEvent, bool, string, error) {
+	event, cached, err := s.capturePage(ctx, target, "", pipeline.HTTPCaptureMode, refresh)
+	if err != nil {
+		if isHTTPBlockEscalatable(err) && ctx.Err() == nil {
+			rendered, wasCached, renderErr := s.capturePage(ctx, target, "", pipeline.BrowserCaptureMode, refresh)
+			if renderErr == nil {
+				return rendered, wasCached, "plain HTTP request was blocked; automatically rendered via isolated browser", nil
+			}
+			if ctx.Err() != nil {
+				return event, cached, "", ctx.Err()
+			}
+			var rge *fetchgov.GovernanceError
+			if errors.As(renderErr, &rge) {
+				return event, cached, "", rge
+			}
+		}
+		return event, cached, "", err
+	}
+	if !strings.Contains(strings.ToLower(event.ContentType), "html") {
+		return event, cached, "", nil
+	}
+	body, err := s.Pipeline.ReadCaptureBody(ctx, event)
+	if err != nil {
+		return event, cached, "", err
+	}
+	rawHTML := pipeline.CaptureText(body, event)
+	if _, gated := fetchgov.DetectAccessGate(event.URL, event.FinalURL, event.ContentType, rawHTML); gated {
+		return event, cached, "", nil
+	}
+	_, spaShell := probe.ExtractDOMSummary(rawHTML)
+	if spaShell {
+		rendered, wasCached, renderErr := s.capturePage(ctx, target, "", pipeline.BrowserCaptureMode, refresh)
+		if renderErr == nil {
+			return rendered, wasCached, "", nil
+		}
+		if ctx.Err() != nil {
+			return event, cached, "", ctx.Err()
+		}
+		return event, cached, "SPA shell detected but browser rendering failed: " + renderErr.Error(), nil
+	}
+	return event, cached, "", nil
+}
+
+func (s *Service) capturePage(ctx context.Context, target, profile string, mode uint8, refresh bool) (pipeline.CaptureEvent, bool, error) {
+	if !refresh {
+		event, err := s.Pipeline.FreshCapture(ctx, target, profile, mode)
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return event, true, err
+		}
+	}
+	fetchKey := contract.HashJSON([]any{"fetch", profile, target, mode})
+	flight := s.fetchFlights.DoChan(fetchKey, func() (any, error) {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer cancel()
+		if mode == pipeline.BrowserCaptureMode {
+			rendered, err := s.SafeClient.Render(fetchCtx, fetchgov.RenderRequest{URL: target})
+			if err != nil {
+				return nil, err
+			}
+			response := acquisition.Response{Body: rendered.HTML, Receipt: acquisition.Receipt{
+				URL: rendered.FinalURL, RequestedURL: target, Status: http.StatusOK,
+				Headers: map[string]string{"content-type": "text/html; charset=utf-8"},
+			}}
+			return s.Pipeline.SaveCapture(fetchCtx, target, profile, mode, captureCacheTTL, response)
+		}
+		return s.acquireHTTPCapture(fetchCtx, target, profile, false)
+	})
+	select {
+	case <-ctx.Done():
+		return pipeline.CaptureEvent{}, false, ctx.Err()
+	case result := <-flight:
+		if result.Err != nil {
+			return pipeline.CaptureEvent{}, false, result.Err
+		}
+		return result.Val.(pipeline.CaptureEvent), false, nil
+	}
+}
+
+func (s *Service) acquireHTTPCapture(ctx context.Context, target, profile string, rejectCaptcha bool) (pipeline.CaptureEvent, error) {
+	resp, err := s.SafeClient.Fetch(ctx, fetchgov.FetchRequest{URL: target, AuthProfile: profile, Stateless: true})
+	if err != nil {
+		return pipeline.CaptureEvent{}, err
+	}
+	if resp.Receipt.Status < http.StatusOK || resp.Receipt.Status >= http.StatusMultipleChoices {
+		return pipeline.CaptureEvent{}, fmt.Errorf("upstream HTTP status %d", resp.Receipt.Status)
+	}
+	if rejectCaptcha && fetchgov.IsCaptchaHTML(resp.Receipt.Headers["content-type"], resp.Body) {
+		return pipeline.CaptureEvent{}, &fetchgov.GovernanceError{Code: fetchgov.ErrCodeChallengeBlocked, Message: "upstream returned a captcha page"}
+	}
+	return s.Pipeline.SaveCapture(ctx, target, profile, pipeline.HTTPCaptureMode, captureCacheTTL, resp)
+}
+
+type CaptureEvidenceInput struct {
+	CaptureRefs    []string `json:"capture_refs,omitempty" jsonschema:"Exact capture references from gorelay_fetch."`
+	ContentSHA256s []string `json:"content_sha256s,omitempty" jsonschema:"Content hashes to look up across captures."`
+	Query          string   `json:"query,omitempty" jsonschema:"Literal substring in the archived body."`
+	Regex          bool     `json:"regex,omitempty" jsonschema:"Use Go RE2 syntax for query."`
+	SourceIDs      []string `json:"source_ids,omitempty" jsonschema:"Restrict to these sources."`
+	AuthProfile    string   `json:"auth_profile,omitempty" jsonschema:"The profile used for capture; omit for anonymous evidence."`
+	Limit          int      `json:"limit,omitempty" jsonschema:"Max hits (default 5, max 20)."`
+}
+
+type CaptureEvidenceHit struct {
+	pipeline.CaptureEvent
+	Snippet        string `json:"snippet"`
+	ByteOffset     int    `json:"byte_offset"`
+	OffsetEncoding string `json:"byte_offset_encoding,omitempty"`
+}
+
+type CaptureEvidenceOutput struct {
+	Hits []CaptureEvidenceHit `json:"hits"`
+}
+
+func (s *Service) CaptureEvidence(ctx context.Context, in CaptureEvidenceInput) (CaptureEvidenceOutput, error) {
+	profile := fetchgov.CanonicalAuthProfileID(in.AuthProfile)
+	if err := contract.AuthorizeProfile(ctx, profile); err != nil {
+		return CaptureEvidenceOutput{}, err
+	}
+	if len(in.CaptureRefs) > 0 && len(in.ContentSHA256s) > 0 {
+		return CaptureEvidenceOutput{}, fmt.Errorf("provide only one of capture_refs or content_sha256s")
+	}
+	if len(in.CaptureRefs)+len(in.ContentSHA256s) == 0 && strings.TrimSpace(in.Query) == "" {
+		return CaptureEvidenceOutput{}, fmt.Errorf("provide capture_refs, content_sha256s, or a query")
+	}
+	if len(in.CaptureRefs)+len(in.ContentSHA256s) > 20 || len(in.Query) > 1024 || in.Limit < 0 || in.Limit > 20 {
+		return CaptureEvidenceOutput{}, fmt.Errorf("limit inputs to 20 references, 1024 query bytes and 20 hits")
+	}
+	if in.Limit == 0 {
+		in.Limit = 5
+	}
+	rawQuery := strings.TrimSpace(in.Query)
+	query := in.Query
+	if !in.Regex {
+		if rawQuery != "" {
+			query = "(?i)" + regexp.QuoteMeta(rawQuery)
+		} else {
+			query = ""
+		}
+	}
+	match, err := regexp.Compile(query)
+	if err != nil {
+		return CaptureEvidenceOutput{}, fmt.Errorf("invalid query: %w", err)
+	}
+	var multiTerms []string
+	if !in.Regex && rawQuery != "" {
+		if terms := extractFocusTerms(rawQuery); len(terms) > 1 {
+			multiTerms = terms
+		}
+	}
+	preferRawHTML := in.Regex || strings.ContainsAny(rawQuery, "<>")
+	var events []pipeline.CaptureEvent
+	if len(in.CaptureRefs) > 0 {
+		for _, ref := range in.CaptureRefs {
+			event, err := s.Pipeline.Capture(ctx, profile, ref)
+			if err != nil {
+				if _, limited := contract.CallerFromContext(ctx); limited && errors.Is(err, gorm.ErrRecordNotFound) {
+					return CaptureEvidenceOutput{}, contract.ErrForbidden
+				}
+				return CaptureEvidenceOutput{}, err
+			}
+			if len(in.SourceIDs) == 0 || slices.Contains(in.SourceIDs, event.SourceID) {
+				events = append(events, event)
+			}
+		}
+	} else if len(in.ContentSHA256s) > 0 {
+		events, err = s.Pipeline.CapturesByDigest(ctx, profile, in.ContentSHA256s, in.SourceIDs, 20)
+		if err != nil {
+			return CaptureEvidenceOutput{}, err
+		}
+	} else {
+		literal := rawQuery
+		if in.Regex {
+			literal, _ = match.LiteralPrefix()
+		}
+		scanLimit := 4 * in.Limit
+		if in.Regex && literal == "" {
+			scanLimit = max(64, 16*in.Limit)
+		}
+		events, err = s.Pipeline.SearchCaptures(ctx, profile, literal, in.SourceIDs, scanLimit)
+		if err != nil {
+			return CaptureEvidenceOutput{}, err
+		}
+	}
+	out := CaptureEvidenceOutput{Hits: make([]CaptureEvidenceHit, 0, len(events))}
+	for _, event := range events {
+		if _, err := s.SafeClient.ScopedTarget(event.URL, profile); err != nil {
+			if len(in.CaptureRefs) != 0 {
+				return CaptureEvidenceOutput{}, err
+			}
+			continue
+		}
+		rawBody, err := s.Pipeline.ReadCaptureBody(ctx, event)
+		if err != nil {
+			return CaptureEvidenceOutput{}, err
+		}
+		isHTML := strings.Contains(strings.ToLower(event.ContentType), "html")
+		rawText := pipeline.CaptureText(rawBody, event)
+		searchText, pos, offsetEncoding := locateEvidenceMatch(rawText, rawBody, event, isHTML, preferRawHTML, match, multiTerms)
+		if pos == nil {
+			continue
+		}
+		start := max(0, pos[0]-160)
+		end := min(len(searchText), max(pos[0]+320, min(pos[1]+160, pos[0]+1024)))
+		for start > 0 && !utf8.RuneStart(searchText[start]) {
+			start--
+		}
+		for end < len(searchText) && !utf8.RuneStart(searchText[end]) {
+			end++
+		}
+		hit := CaptureEvidenceHit{CaptureEvent: event, Snippet: searchText[start:end], ByteOffset: start, OffsetEncoding: offsetEncoding}
+		out.Hits = append(out.Hits, hit)
+		if len(out.Hits) == in.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// locateEvidenceMatch shares the focus multi-term scoring core with FetchPage
+// so plain-text evidence lookups search cleaned Markdown first (avoiding raw
+// HTML tag fragments) while preserving exact raw/regex verification semantics.
+func locateEvidenceMatch(rawText, rawBody string, event pipeline.CaptureEvent, isHTML, preferRawHTML bool, match *regexp.Regexp, multiTerms []string) (string, []int, string) {
+	rawEncoding := ""
+	if event.CharsetDecode {
+		rawEncoding = "utf-8"
+	}
+	findIn := func(text string) []int {
+		if pos := match.FindStringIndex(text); pos != nil {
+			return pos
+		}
+		if len(multiTerms) > 1 {
+			cands, _ := scoreMultiTermFocusBlocks(text, multiTerms, 640)
+			if len(cands) > 0 {
+				sort.SliceStable(cands, func(i, j int) bool {
+					if cands[i].score != cands[j].score {
+						return cands[i].score > cands[j].score
+					}
+					return cands[i].match[0] < cands[j].match[0]
+				})
+				return cands[0].match
+			}
+		}
+		return nil
+	}
+	if isHTML && !preferRawHTML {
+		rendered, _ := pipeline.RenderCaptureBody(rawBody, event)
+		if pos := findIn(rendered); pos != nil {
+			return rendered, pos, "rendered-markdown-utf-8"
+		}
+		if pos := findIn(rawText); pos != nil {
+			return rawText, pos, rawEncoding
+		}
+		return "", nil, ""
+	}
+	if pos := findIn(rawText); pos != nil {
+		return rawText, pos, rawEncoding
+	}
+	if isHTML {
+		rendered, _ := pipeline.RenderCaptureBody(rawBody, event)
+		if pos := findIn(rendered); pos != nil {
+			return rendered, pos, "rendered-markdown-utf-8"
+		}
+	}
+	return "", nil, ""
+}

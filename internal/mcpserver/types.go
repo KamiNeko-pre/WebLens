@@ -40,15 +40,17 @@ type ProbeSourceInput struct {
 	DetectAPI   bool   `json:"detect_api,omitempty" jsonschema:"Sniff JSON endpoints and embedded JSON in HTML."`
 	UseBrowser  string `json:"use_browser,omitempty" jsonschema:"Headless browser policy: auto (default), always, or never."`
 	AuthProfile string `json:"auth_profile,omitempty" jsonschema:"Optional configured auth_profile name for this domain."`
+	Reference   bool   `json:"-"`
+	LinkQuery   string `json:"link_query,omitempty" jsonschema:"Literal filter for discovered same-site links by URL or anchor text."`
 }
 
 type ProbeSourceOutput = probe.ProbeResult
 
 type APISpecInput struct {
-	URLTemplate    string            `json:"url_template" jsonschema:"Target API URL, e.g. 'https://api.example.com/items?per_page=5'."`
+	URLTemplate    string            `json:"url_template" jsonschema:"Target API URL with optional {param} placeholders, e.g. 'https://api.example.com/repos/{owner}/{repo}/items?per_page=5'."`
 	Method         string            `json:"method,omitempty" jsonschema:"HTTP method (default GET)."`
 	Headers        map[string]string `json:"headers,omitempty" jsonschema:"Optional request headers."`
-	BodyTemplate   string            `json:"body_template,omitempty" jsonschema:"Optional POST/PUT body."`
+	BodyTemplate   string            `json:"body_template,omitempty" jsonschema:"Optional POST/PUT body with optional {param} placeholders."`
 	ItemsPath      string            `json:"items_path,omitempty" jsonschema:"JSON pointer to item array, e.g. '/data/items' ('' for root array)."`
 	FieldMapping   map[string]string `json:"field_mapping,omitempty" jsonschema:"output_field -> JSON pointer map (omit to keep all fields)."`
 	Pagination     string            `json:"pagination,omitempty" jsonschema:"Pagination mode; auto-merges page_param with existing URL query params."`
@@ -109,6 +111,9 @@ type DeployAndRunInput struct {
 	RollbackTo   int                       `json:"rollback_to,omitempty" jsonschema:"Restore this prior version number instead of deploying new code."`
 	Query        *RecordQueryInput         `json:"query,omitempty" jsonschema:"Single server-side view over saved rows. Omit for compact receipt + export_urls."`
 	Queries      map[string]map[string]any `json:"queries,omitempty" jsonschema:"Up to 4 named views (name -> same schema as query), returned in data.views."`
+	DryRun       bool                      `json:"-"`
+	UseTrial     bool                      `json:"-"`
+	ProbeRef     string                    `json:"-"`
 }
 
 type RunConnectorInput struct {

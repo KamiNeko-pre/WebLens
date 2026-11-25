@@ -1,4 +1,4 @@
-// mcp-check verifies the 6-tool GoRelay v2 Streamable HTTP MCP interface.
+// mcp-check verifies GoRelay tool discovery and catalog access over Streamable HTTP.
 package main
 
 import (
@@ -25,7 +25,7 @@ func (t authenticatedTransport) RoundTrip(r *http.Request) (*http.Response, erro
 }
 
 func main() {
-	endpoint := flag.String("url", "http://127.0.0.1:8080/mcp", "Public GoRelay v2 MCP endpoint")
+	endpoint := flag.String("url", "http://127.0.0.1:8080/mcp/v3", "GoRelay MCP endpoint")
 	sourceIDs := flag.String("sources", "", "Optional comma-separated source_ids for evidence search")
 	query := flag.String("query", "", "Optional BM25 evidence query")
 	flag.Parse()
@@ -54,17 +54,25 @@ func check(endpoint, rawSources, query string) error {
 	if err != nil {
 		return fmt.Errorf("tool discovery: %w", err)
 	}
-	fmt.Printf("MCP v2 connected; %d tools visible:\n", len(listed.Tools))
+	fmt.Printf("GoRelay MCP connected; %d tools visible:\n", len(listed.Tools))
+	catalogTool, evidenceTool := "gorelay_list_sources", "gorelay_search_evidence"
+	v3 := false
 	for _, tool := range listed.Tools {
 		fmt.Println("- " + tool.Name)
+		if tool.Name == "gorelay_status" {
+			v3 = true
+		}
+	}
+	if v3 {
+		catalogTool, evidenceTool = "gorelay_status", "gorelay_evidence"
 	}
 
 	listRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "gorelay_list_sources",
+		Name:      catalogTool,
 		Arguments: map[string]any{},
 	})
 	if err != nil || listRes.IsError {
-		return fmt.Errorf("gorelay_list_sources failed: err=%v res=%+v", err, listRes)
+		return fmt.Errorf("%s failed: err=%v res=%+v", catalogTool, err, listRes)
 	}
 	pretty, _ := json.MarshalIndent(listRes.StructuredContent, "", "  ")
 	fmt.Println(string(pretty))
@@ -77,7 +85,7 @@ func check(endpoint, rawSources, query string) error {
 			}
 		}
 		evRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "gorelay_search_evidence",
+			Name:      evidenceTool,
 			Arguments: map[string]any{"source_ids": ids, "query": query},
 		})
 		if err != nil {
@@ -86,7 +94,7 @@ func check(endpoint, rawSources, query string) error {
 		evData, _ := json.MarshalIndent(evRes.StructuredContent, "", "  ")
 		fmt.Println(string(evData))
 		if evRes.IsError {
-			return fmt.Errorf("gorelay_search_evidence returned tool error")
+			return fmt.Errorf("%s returned tool error", evidenceTool)
 		}
 	}
 	return nil

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"gorelay/internal/connector"
+	"gorelay/internal/contract"
 	"gorelay/internal/fetchgov"
 	"gorelay/internal/pipeline"
 	"gorelay/internal/probe"
@@ -95,6 +96,10 @@ func (b ConnectorBackend) ListSources(ctx context.Context, in ListSourcesInput) 
 }
 
 func (b ConnectorBackend) ProbeSource(ctx context.Context, in ProbeSourceInput) (ProbeSourceOutput, error) {
+	in.AuthProfile = fetchgov.CanonicalAuthProfileID(in.AuthProfile)
+	if err := contract.AuthorizeProfile(ctx, in.AuthProfile); err != nil {
+		return ProbeSourceOutput{}, err
+	}
 	if in.URL == "" {
 		return ProbeSourceOutput{}, &ToolFailure{
 			Code:          "INVALID_ARGUMENTS",
@@ -107,30 +112,13 @@ func (b ConnectorBackend) ProbeSource(ctx context.Context, in ProbeSourceInput) 
 		DetectAPI:   in.DetectAPI,
 		UseBrowser:  in.UseBrowser,
 		AuthProfile: in.AuthProfile,
+		Reference:   in.Reference,
+		LinkQuery:   in.LinkQuery,
 	})
 	if err != nil {
 		var ge *fetchgov.GovernanceError
 		if errors.As(err, &ge) {
-			details := map[string]any{"host": ge.Host}
-			if ge.StatusCode > 0 {
-				details["status_code"] = ge.StatusCode
-			}
-			if ge.RetryAfterSec > 0 {
-				details["retry_after_sec"] = ge.RetryAfterSec
-			}
-			steps := []string{"Check target access policy or retry later."}
-			switch ge.Code {
-			case fetchgov.ErrCodeRobotsDisallowed:
-				steps = []string{"Respect robots.txt; do not scrape disallowed paths."}
-			case fetchgov.ErrCodeSSRFBlocked:
-				steps = []string{"Only public HTTP(S) URLs are allowed; private/loopback IPs are blocked."}
-			}
-			return res, &ToolFailure{
-				Code:          ge.Code,
-				Message:       ge.Error(),
-				RecoverySteps: steps,
-				Details:       details,
-			}
+			return res, governanceFailure(ge, b.Service.SafeClient.HasIsolatedBrowser(), in.UseBrowser, in.AuthProfile)
 		}
 		return res, err
 	}
@@ -185,7 +173,7 @@ func (b ConnectorBackend) DeployAndRun(ctx context.Context, in DeployAndRunInput
 		return ExecutionOutput{}, &ToolFailure{Code: "INVALID_ARGUMENTS", Message: err.Error(), RecoverySteps: defaultRecovery["gorelay_deploy_and_run"]}
 	}
 	waitMS := in.WaitMS
-	if waitMS <= 0 {
+	if waitMS <= 0 && !in.UseTrial {
 		waitMS = 5000
 	}
 	res, err := b.Service.DeployAndRun(ctx, connector.DeployAndRunInput{
@@ -203,11 +191,20 @@ func (b ConnectorBackend) DeployAndRun(ctx context.Context, in DeployAndRunInput
 		RollbackTo:   in.RollbackTo,
 		Query:        query,
 		Queries:      queries,
+		DryRun:       in.DryRun,
+		UseTrial:     in.UseTrial,
+		ProbeRef:     in.ProbeRef,
 	}, RequestBaseURL(ctx))
 	if err != nil {
+		if errors.Is(err, contract.ErrForbidden) {
+			return ExecutionOutput{}, err
+		}
 		details := map[string]any{"active_version": res.ActiveVersion, "intact_cached_rows": res.IntactCachedRows}
 		if res.Drift != nil {
 			details["drift"] = res.Drift
+		}
+		if res.HTMLExcerpt != "" {
+			details["html_excerpt"] = res.HTMLExcerpt
 		}
 		return res, &ToolFailure{
 			Code:          "DEPLOY_FAILED",
@@ -247,6 +244,9 @@ func (b ConnectorBackend) RunConnector(ctx context.Context, in RunConnectorInput
 		Queries:         queries,
 	}, RequestBaseURL(ctx))
 	if err != nil {
+		if errors.Is(err, contract.ErrForbidden) {
+			return ExecutionOutput{}, err
+		}
 		code := "RUN_FAILED"
 		if res.Status == connector.StatusDegraded {
 			code = "SKILL_DRIFT_DETECTED"
@@ -272,6 +272,9 @@ func (b ConnectorBackend) GetJobData(ctx context.Context, in JobDataInput) (Exec
 	}
 	if in.JobID == 0 {
 		if in.SourceID != "" && !in.Cancel {
+			if err := b.Service.AuthorizeSource(ctx, in.SourceID); err != nil {
+				return ExecutionOutput{}, err
+			}
 			var page pipeline.DeliveredPage
 			switch {
 			case len(queries) > 0:
@@ -309,6 +312,9 @@ func (b ConnectorBackend) GetJobData(ctx context.Context, in JobDataInput) (Exec
 }
 
 func (b ConnectorBackend) SearchEvidence(ctx context.Context, in SearchEvidenceInput) (SearchEvidenceOutput, error) {
+	if _, limited := contract.CallerFromContext(ctx); limited {
+		return SearchEvidenceOutput{}, contract.ErrForbidden
+	}
 	if len(in.SourceIDs) == 0 && in.SnapshotRef == "" {
 		return SearchEvidenceOutput{}, &ToolFailure{
 			Code:          "INVALID_ARGUMENTS",
@@ -317,4 +323,67 @@ func (b ConnectorBackend) SearchEvidence(ctx context.Context, in SearchEvidenceI
 		}
 	}
 	return b.Service.Pipeline.SearchEvidence(ctx, in.SourceIDs, in.Query, in.SnapshotRef, in.Cursor, in.PageSize, RequestBaseURL(ctx))
+}
+
+func governanceFailure(ge *fetchgov.GovernanceError, hasBrowser bool, useBrowser, authProfile string) *ToolFailure {
+	details := map[string]any{}
+	if ge.Host != "" {
+		details["host"] = ge.Host
+	}
+	if ge.StatusCode > 0 {
+		details["status_code"] = ge.StatusCode
+	}
+	if ge.RetryAfterSec > 0 {
+		details["retry_after_sec"] = ge.RetryAfterSec
+	}
+	var steps []string
+	switch ge.Code {
+	case fetchgov.ErrCodeRobotsDisallowed:
+		steps = []string{"Respect robots.txt; do not fetch disallowed paths."}
+	case fetchgov.ErrCodeSSRFBlocked:
+		steps = []string{"Only public HTTP(S) URLs are allowed; private, loopback, and metadata addresses are blocked."}
+	case fetchgov.ErrCodeContentTypeRejected:
+		steps = []string{"This URL returned a non-text binary format (such as PDF or archive). Find an HTML, JSON, RSS/Atom, or plain-text alternative URL on the same site."}
+	case fetchgov.ErrCodeAuthRequired, fetchgov.ErrCodeChallengeBlocked:
+		if hasBrowser && useBrowser != "always" && authProfile == "" {
+			steps = append(steps, "Retry with use_browser=\"always\" if the site blocks plain HTTP clients (login walls and CAPTCHAs are never bypassed).")
+		}
+		if authProfile == "" {
+			steps = append(steps, "If the page requires authentication, configure and pass an authorized auth_profile.")
+		}
+		if len(steps) == 0 {
+			steps = []string{"Target blocked automated access; stop and use an official API, RSS/Atom feed, or authorized auth_profile."}
+		}
+	case fetchgov.ErrCodeRateLimited, fetchgov.ErrCodeCircuitOpen:
+		steps = []string{"Respect the host cooldown and retry after retry_after_sec."}
+	default:
+		steps = []string{"Check target access policy, URL syntax, or retry later."}
+	}
+	return &ToolFailure{
+		Code:          ge.Code,
+		Message:       ge.Error(),
+		RecoverySteps: steps,
+		Details:       details,
+	}
+}
+
+func (b ConnectorBackend) FetchPage(ctx context.Context, in connector.FetchPageInput) (connector.FetchPageOutput, error) {
+	out, err := b.Service.FetchPage(ctx, in)
+	var governed *fetchgov.GovernanceError
+	if errors.As(err, &governed) {
+		return out, governanceFailure(governed, b.Service.SafeClient.HasIsolatedBrowser(), in.UseBrowser, in.AuthProfile)
+	}
+	return out, err
+}
+
+func (b ConnectorBackend) CaptureEvidence(ctx context.Context, in connector.CaptureEvidenceInput) (connector.CaptureEvidenceOutput, error) {
+	return b.Service.CaptureEvidence(ctx, in)
+}
+
+func (b ConnectorBackend) SearchEnabled() bool {
+	return b.Service != nil && b.Service.Cfg.SearchProvider != nil
+}
+
+func (b ConnectorBackend) Search(ctx context.Context, in connector.SearchInput) (connector.SearchOutput, error) {
+	return b.Service.Search(ctx, in)
 }

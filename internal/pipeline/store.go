@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"gorelay/internal/acquisition"
+	"gorelay/internal/contract"
 	"gorelay/internal/knowledge"
+	"gorelay/internal/repository"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -54,6 +56,7 @@ type cachedEvidenceIndex struct {
 type Store struct {
 	DB               *gorm.DB
 	SnapshotDir      string
+	CaptureBlobs     BlobStore
 	MaxQueryBytes    int
 	MaxEvidenceBlobs int
 
@@ -208,13 +211,8 @@ func writeSnapshotGzip(gzPath, body string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create snapshot dir: %w", err)
 	}
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	if _, err := zw.Write([]byte(body)); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := zw.Close(); err != nil {
+	compressed, err := gzipSnapshot(body)
+	if err != nil {
 		return err
 	}
 	tmpFile, err := os.CreateTemp(dir, filepath.Base(gzPath)+".*.tmp")
@@ -222,7 +220,7 @@ func writeSnapshotGzip(gzPath, body string) error {
 		return err
 	}
 	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+	if _, err := tmpFile.Write(compressed); err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
 		return err
@@ -247,8 +245,48 @@ func writeSnapshotGzip(gzPath, body string) error {
 	return nil
 }
 
+func gzipSnapshot(body string) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := io.WriteString(zw, body); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func Migrate(db *gorm.DB) error {
-	return db.AutoMigrate(&SourceRecord{}, &SnapshotBlob{}, &JobRecordHit{})
+	return repository.WithMigrationLock(db, func(tx *gorm.DB) error {
+		mysql := tx.Dialector != nil && tx.Dialector.Name() == "mysql"
+		legacy := mysql &&
+			tx.Migrator().HasTable(&captureBlob{}) && !tx.Migrator().HasColumn(&captureBlob{}, "id")
+		if legacy {
+			if err := tx.Exec(`ALTER TABLE content_blobs
+				ADD UNIQUE KEY uk_auth_sha (auth_profile_id, content_sha256),
+				DROP PRIMARY KEY, ADD COLUMN id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY FIRST`).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.AutoMigrate(&SourceRecord{}, &SnapshotBlob{}, &JobRecordHit{}, &captureBlob{}, &CaptureEvent{}, &urlSnapshotCache{}, &snapshotChunk{}); err != nil {
+			return err
+		}
+		if mysql {
+			if !tx.Migrator().HasIndex(&snapshotChunk{}, "idx_snapshot_chunks_ngram") {
+				if err := tx.Exec("ALTER TABLE snapshot_chunks ADD FULLTEXT INDEX idx_snapshot_chunks_ngram (body) WITH PARSER ngram").Error; err != nil {
+					return err
+				}
+			}
+			return tx.Exec(`UPDATE content_blobs AS b
+				SET b.content_type = COALESCE((SELECT c.content_type FROM capture_events AS c
+					WHERE c.auth_profile_id = b.auth_profile_id AND c.content_sha256 = b.content_sha256
+					ORDER BY c.fetched_at ASC, c.capture_id ASC LIMIT 1), '')
+				WHERE b.content_type IS NULL`).Error
+		}
+		return nil
+	})
 }
 
 // ArchiveSnapshot compresses raw HTTP bytes synchronously with gzip under content-addressed
@@ -295,16 +333,57 @@ func (s *Store) IngestBatchTx(ctx context.Context, tx *gorm.DB, in IngestInput) 
 	pendingGzips := make([]pendingSnapshotWrite, 0, len(in.Evidence))
 	var singleEvidenceRef string
 	evidenceCount := 0
+	stagedIdx := 0
 	for _, ev := range in.Evidence {
 		if ev.Body == "" {
 			continue
 		}
 		evidenceCount++
-		ref, gzPath, blob := prepareSnapshotBlob(dir, in.SourceID, in.JobID, ev)
-		if err := tx.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&blob).Error; err != nil {
-			return out, err
+		var ref string
+		if in.UseCaptureEvents {
+			if stagedIdx < len(in.StagedCaptures) {
+				staged := in.StagedCaptures[stagedIdx]
+				stagedIdx++
+				staged.Event.SourceID, staged.Event.JobID = in.SourceID, in.JobID
+				redundantKey, attachErr := s.attachStagedCaptureTx(ctx, tx.WithContext(ctx), &staged.Event, &staged.Blob, staged.UploadedKey)
+				if errors.Is(attachErr, errCaptureBlobNeedsUpload) {
+					if err := s.insertCaptureFallback(ctx, tx.WithContext(ctx), &staged.Event, &staged.Blob, staged.Body); err != nil {
+						return out, err
+					}
+				} else if attachErr != nil {
+					return out, attachErr
+				} else if redundantKey != "" {
+					out.RedundantBlobKeys = append(out.RedundantBlobKeys, redundantKey)
+				}
+				ref = staged.Event.CaptureID
+			} else {
+				target := ev.Receipt.RequestedURL
+				if target == "" {
+					target = ev.Receipt.URL
+				}
+				if target == "" {
+					target = in.TargetURL
+				}
+				mode := uint8(HTTPCaptureMode)
+				if ev.Receipt.Method == "RENDER" {
+					mode = BrowserCaptureMode
+				}
+				event, blob := prepareCapture(target, in.AuthProfileID, mode, ev)
+				event.SourceID, event.JobID = in.SourceID, in.JobID
+				if err := s.insertCaptureFallback(ctx, tx.WithContext(ctx), &event, &blob, ev.ArchiveBody()); err != nil {
+					return out, err
+				}
+				ref = event.CaptureID
+			}
+		} else {
+			var gzPath string
+			var blob SnapshotBlob
+			ref, gzPath, blob = prepareSnapshotBlob(dir, in.SourceID, in.JobID, ev)
+			if err := tx.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&blob).Error; err != nil {
+				return out, err
+			}
+			pendingGzips = append(pendingGzips, pendingSnapshotWrite{gzPath: gzPath, body: ev.Body})
 		}
-		pendingGzips = append(pendingGzips, pendingSnapshotWrite{gzPath: gzPath, body: ev.Body})
 		if evidenceCount == 1 {
 			singleEvidenceRef = ref
 		} else {
@@ -355,6 +434,10 @@ func (s *Store) IngestBatchTx(ctx context.Context, tx *gorm.DB, in IngestInput) 
 	}
 
 	for _, rawRow := range in.Records {
+		if !RowSatisfiesSchema(rawRow, in.OutputSchema) {
+			out.DroppedInvalidRows++
+			continue
+		}
 		proj := SanitizeAndProject(rawRow, in.OutputSchema)
 		if prevHash, dup := seenKeys[proj.EntityKey]; dup && prevHash == proj.ContentHash {
 			out.SkippedDuplicates++
@@ -374,17 +457,38 @@ func (s *Store) IngestBatchTx(ctx context.Context, tx *gorm.DB, in IngestInput) 
 				appendHit(existing.ID, ref, provenance)
 				continue
 			}
-			if err := tx.WithContext(ctx).Model(&SourceRecord{}).Where("id = ?", existing.ID).Update("is_current", nil).Error; err != nil {
-				return out, err
+			if !in.StageOnly {
+				if err := tx.WithContext(ctx).Model(&SourceRecord{}).Where("id = ?", existing.ID).Update("is_current", nil).Error; err != nil {
+					return out, err
+				}
 			}
 		} else if !errors.Is(findErr, gorm.ErrRecordNotFound) {
 			return out, findErr
 		}
 
+		if in.StageOnly && in.JobID > 0 {
+			var staged SourceRecord
+			stageErr := tx.WithContext(ctx).
+				Where("source_id = ? AND entity_key = ? AND job_id = ? AND is_current IS NULL", in.SourceID, proj.EntityKey, in.JobID).
+				Order("id DESC").
+				First(&staged).Error
+			if stageErr == nil && staged.ContentHash == proj.ContentHash {
+				out.SkippedDuplicates++
+				appendHit(staged.ID, ref, provenance)
+				continue
+			} else if stageErr != nil && !errors.Is(stageErr, gorm.ErrRecordNotFound) {
+				return out, stageErr
+			}
+		}
+
+		var isCurrent *bool
+		if !in.StageOnly {
+			isCurrent = &currentTrue
+		}
 		rec := SourceRecord{
 			SourceID:         in.SourceID,
 			EntityKey:        proj.EntityKey,
-			IsCurrent:        &currentTrue,
+			IsCurrent:        isCurrent,
 			ConnectorVersion: in.ConnectorVersion,
 			JobID:            in.JobID,
 			ContentHash:      proj.ContentHash,
@@ -411,8 +515,90 @@ func (s *Store) IngestBatchTx(ctx context.Context, tx *gorm.DB, in IngestInput) 
 		}
 		out.MatchedRows = len(pendingHits)
 	}
-	s.InvalidateSourceCache(in.SourceID)
+	if !in.StageOnly {
+		s.InvalidateSourceCache(in.SourceID)
+	}
 	return out, nil
+}
+
+// PromoteJobToCurrentTx atomically publishes all staged rows recorded by jobID
+// to is_current = true inside the caller's finalization transaction so failed
+// or incomplete multi-page refreshes never mutate the published source table.
+func (s *Store) PromoteJobToCurrentTx(ctx context.Context, tx *gorm.DB, sourceID string, jobID uint64) error {
+	if jobID == 0 || strings.TrimSpace(sourceID) == "" {
+		return nil
+	}
+	if tx == nil {
+		tx = s.DB
+	}
+	type stagedRow struct {
+		RecordID  uint64 `gorm:"column:record_id"`
+		EntityKey string `gorm:"column:entity_key"`
+		IsCurrent *bool  `gorm:"column:is_current"`
+	}
+	var hits []stagedRow
+	if err := tx.WithContext(ctx).
+		Table("job_record_hits").
+		Select("job_record_hits.record_id, source_records.entity_key, source_records.is_current").
+		Joins("INNER JOIN source_records ON source_records.id = job_record_hits.record_id").
+		Where("job_record_hits.job_id = ? AND source_records.source_id = ?", jobID, sourceID).
+		Order("job_record_hits.seq ASC, job_record_hits.id ASC").
+		Scan(&hits).Error; err != nil {
+		return err
+	}
+	if len(hits) == 0 {
+		return nil
+	}
+
+	type winner struct {
+		recordID  uint64
+		isCurrent bool
+	}
+	latestByKey := make(map[string]winner, len(hits))
+	keyOrder := make([]string, 0, len(hits))
+	for _, h := range hits {
+		if _, seen := latestByKey[h.EntityKey]; !seen {
+			keyOrder = append(keyOrder, h.EntityKey)
+		}
+		latestByKey[h.EntityKey] = winner{
+			recordID:  h.RecordID,
+			isCurrent: h.IsCurrent != nil && *h.IsCurrent,
+		}
+	}
+
+	keysToSwap := make([]string, 0, len(keyOrder))
+	idsToPromote := make([]uint64, 0, len(keyOrder))
+	for _, k := range keyOrder {
+		w := latestByKey[k]
+		if w.isCurrent {
+			continue
+		}
+		keysToSwap = append(keysToSwap, k)
+		idsToPromote = append(idsToPromote, w.recordID)
+	}
+	if len(idsToPromote) == 0 {
+		return nil
+	}
+
+	const batchSize = 200
+	for start := 0; start < len(keysToSwap); start += batchSize {
+		end := min(len(keysToSwap), start+batchSize)
+		if err := tx.WithContext(ctx).Model(&SourceRecord{}).
+			Where("source_id = ? AND is_current = ? AND entity_key IN ?", sourceID, true, keysToSwap[start:end]).
+			Update("is_current", nil).Error; err != nil {
+			return err
+		}
+	}
+	for start := 0; start < len(idsToPromote); start += batchSize {
+		end := min(len(idsToPromote), start+batchSize)
+		if err := tx.WithContext(ctx).Model(&SourceRecord{}).
+			Where("id IN ?", idsToPromote[start:end]).
+			Update("is_current", true).Error; err != nil {
+			return err
+		}
+	}
+	s.InvalidateSourceCache(sourceID)
+	return nil
 }
 
 func registerEvidenceURLs(urlToRef map[string]string, ref string, ev acquisition.Response) {
@@ -453,10 +639,10 @@ func resolveRowProvenance(evidenceCount int, singleEvidenceRef string, urlToRef 
 }
 
 type jobQueryResolution struct {
-	Query           *gorm.DB
-	SelectCols      string
-	Notice          string
-	Unreconstruct   bool
+	Query         *gorm.DB
+	SelectCols    string
+	Notice        string
+	Unreconstruct bool
 }
 
 func (s *Store) scopedRecordsQuery(ctx context.Context, sourceID string, jobID uint64) (jobQueryResolution, error) {
@@ -465,9 +651,14 @@ func (s *Store) scopedRecordsQuery(ctx context.Context, sourceID string, jobID u
 		if sourceID != "" {
 			q = q.Where("source_records.source_id = ?", sourceID)
 		}
+		if caller, limited := contract.CallerFromContext(ctx); limited {
+			q = q.Where(`EXISTS (SELECT 1 FROM connector_versions AS v
+				WHERE v.source_id = source_records.source_id AND v.version = source_records.connector_version
+				AND COALESCE(LOWER(v.auth_profile_ref), '') IN ?)`, caller.AllowedProfiles)
+		}
 		return jobQueryResolution{
 			Query:      q,
-			SelectCols: "source_records.id, source_records.source_id, source_records.payload_json, source_records.snapshot_ref, source_records.provenance",
+			SelectCols: "source_records.id, source_records.source_id, source_records.payload_json, source_records.snapshot_ref, source_records.provenance, source_records.source_url",
 		}, nil
 	}
 
@@ -484,7 +675,7 @@ func (s *Store) scopedRecordsQuery(ctx context.Context, sourceID string, jobID u
 		}
 		return jobQueryResolution{
 			Query:      q,
-			SelectCols: "source_records.id, source_records.source_id, source_records.payload_json, job_record_hits.snapshot_ref AS snapshot_ref, job_record_hits.provenance AS provenance",
+			SelectCols: "source_records.id, source_records.source_id, source_records.payload_json, job_record_hits.snapshot_ref AS snapshot_ref, job_record_hits.provenance AS provenance, source_records.source_url",
 		}, nil
 	}
 
@@ -516,7 +707,7 @@ func (s *Store) scopedRecordsQuery(ctx context.Context, sourceID string, jobID u
 		}
 		return jobQueryResolution{
 			Query:      qDirect,
-			SelectCols: "source_records.id, source_records.source_id, source_records.payload_json, source_records.snapshot_ref, source_records.provenance",
+			SelectCols: "source_records.id, source_records.source_id, source_records.payload_json, source_records.snapshot_ref, source_records.provenance, source_records.source_url",
 			Notice:     notice,
 		}, nil
 	}
@@ -528,7 +719,7 @@ func (s *Store) scopedRecordsQuery(ctx context.Context, sourceID string, jobID u
 	}
 	return jobQueryResolution{
 		Query:      qDirect,
-		SelectCols: "source_records.id, source_records.source_id, source_records.payload_json, source_records.snapshot_ref, source_records.provenance",
+		SelectCols: "source_records.id, source_records.source_id, source_records.payload_json, source_records.snapshot_ref, source_records.provenance, source_records.source_url",
 	}, nil
 }
 
@@ -591,7 +782,7 @@ func (s *Store) DeliverReceipt(ctx context.Context, sourceID string, jobID uint6
 	sort.Strings(page.Fields)
 	page.Returned = len(page.Records)
 	if total > int64(page.Returned) {
-		page.Summary = fmt.Sprintf("Cleaned and persisted %d records (%d sample rows shown). Pass query={fields,where,order_by,limit,group_by,extract_urls} to compute/slice results without downloading raw bulk data, or read export_urls.", total, page.Returned)
+		page.Summary = fmt.Sprintf("Cleaned and persisted %d records (%d sample rows shown). Use gorelay_run_source with filter, fields, group_by, order_by, limit, or export_format=\"csv\" to slice results without downloading raw bulk data, or read export_urls.", total, page.Returned)
 	}
 	if scope.Notice != "" {
 		if page.Summary != "" {
@@ -900,27 +1091,39 @@ func readSnapshotText(blob SnapshotBlob) (string, error) {
 	if blob.GzipPath == "" {
 		return blob.PlainExcerpt, nil
 	}
-	f, err := os.Open(filepath.FromSlash(blob.GzipPath))
+	raw, err := readSnapshotBody(blob.GzipPath, blob.SnapshotRef)
 	if err != nil {
-		return "", fmt.Errorf("open snapshot gzip %s: %w", blob.SnapshotRef, err)
+		return "", err
+	}
+	return SanitizeText(raw), nil
+}
+
+func readSnapshotBody(path, ref string) (string, error) {
+	f, err := os.Open(filepath.FromSlash(path))
+	if err != nil {
+		return "", fmt.Errorf("open snapshot gzip %s: %w", ref, err)
 	}
 	defer f.Close()
-	zr, err := gzip.NewReader(f)
+	return decodeSnapshotBody(f, ref)
+}
+
+func decodeSnapshotBody(compressed io.Reader, ref string) (string, error) {
+	zr, err := gzip.NewReader(compressed)
 	if err != nil {
-		return "", fmt.Errorf("decode snapshot gzip %s: %w", blob.SnapshotRef, err)
+		return "", fmt.Errorf("decode snapshot gzip %s: %w", ref, err)
 	}
 	defer zr.Close()
 	raw, err := io.ReadAll(io.LimitReader(zr, 6*1024*1024))
 	if err != nil {
-		return "", fmt.Errorf("read snapshot gzip %s: %w", blob.SnapshotRef, err)
+		return "", fmt.Errorf("read snapshot gzip %s: %w", ref, err)
 	}
-	if len(blob.SnapshotRef) == 64 {
+	if len(ref) == 64 {
 		sum := sha256.Sum256(raw)
-		if got := hex.EncodeToString(sum[:]); !strings.EqualFold(got, blob.SnapshotRef) {
-			return "", fmt.Errorf("snapshot %s checksum mismatch: got %s", blob.SnapshotRef, got)
+		if got := hex.EncodeToString(sum[:]); !strings.EqualFold(got, ref) {
+			return "", fmt.Errorf("snapshot %s checksum mismatch: got %s", ref, got)
 		}
 	}
-	return SanitizeText(string(raw)), nil
+	return string(raw), nil
 }
 
 func sliceSnapshotText(blob SnapshotBlob, fullText, cursor string, chunkRunes int, baseURL string) EvidencePage {

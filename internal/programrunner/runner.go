@@ -15,6 +15,8 @@ const SnapshotBatchHeader = "X-GoRelay-Snapshot-Batch"
 
 type SnapshotLookup func([]string) (map[string]acquisition.Response, error)
 
+type Executor func(context.Context, Request, *engine.CheckpointHooks) (engine.ProgramResult, error)
+
 type Request struct {
 	Program                 engine.ProgramRequest           `json:"program"`
 	Limits                  engine.ProgramLimits            `json:"limits"`
@@ -168,7 +170,7 @@ func RunWithClient(ctx context.Context, in Request, lookup SnapshotLookup, cp *e
 	}
 
 	var renderFn engine.RenderFunc
-	if gov != nil {
+	if gov != nil && in.AuthProfile == "" {
 		renderFn = func(ctx context.Context, targetURL, waitSelector string) (acquisition.Response, error) {
 			res, rerr := gov.Render(ctx, fetchgov.RenderRequest{
 				URL:            targetURL,

@@ -9,6 +9,7 @@ import (
 
 	taskmodel "gorelay/internal/task"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ClaimCrawlTask grants a bounded attempt; PEL transfer alone is not ownership.
@@ -21,22 +22,21 @@ func ClaimCrawlTask(ctx context.Context, task taskmodel.CrawlTask, lease time.Du
 		return "", err
 	}
 	token := hex.EncodeToString(tokenBytes[:])
-	now := time.Now()
+	now := time.Now().UTC()
 	updates := map[string]any{"started_at": now, "lease_until": now.Add(lease), "run_token": token}
+	ownership := DB.WithContext(ctx).Model(&taskmodel.CrawlTask{}).
+		Where("id = ? AND status = ? AND dispatch_attempt = ? AND cancelled = ?", task.ID, task.Status, max(1, task.DispatchAttempt), false)
 	if task.Status == taskmodel.StatusQueued {
-		if err := TransitionCrawlTask(ctx, task.ID, taskmodel.StatusQueued, taskmodel.StatusRunning, updates); err != nil {
-			return "", err
-		}
-		return token, nil
-	}
-	if !reclaim || task.Status != taskmodel.StatusRunning {
+		updates["status"] = taskmodel.StatusRunning
+	} else if reclaim && task.Status == taskmodel.StatusRunning {
+		updates["retry_count"] = gorm.Expr("retry_count + 1")
+		ownership = ownership.Where("run_token = ? AND lease_until <= ?", task.RunToken, now)
+	} else {
 		return "", ErrTaskTransitionConflict
 	}
-	updates["retry_count"] = gorm.Expr("retry_count + 1")
-	result := DB.WithContext(ctx).Model(&taskmodel.CrawlTask{}).
-		Where("id = ? AND status = ? AND run_token = ? AND lease_until <= ?", task.ID, taskmodel.StatusRunning, task.RunToken, now).Updates(updates)
+	result := ownership.Updates(updates)
 	if result.Error != nil {
-		return "", fmt.Errorf("reclaim task %d: %w", task.ID, result.Error)
+		return "", fmt.Errorf("claim task %d: %w", task.ID, result.Error)
 	}
 	if result.RowsAffected != 1 {
 		return "", ErrTaskTransitionConflict
@@ -46,7 +46,7 @@ func ClaimCrawlTask(ctx context.Context, task taskmodel.CrawlTask, lease time.Du
 
 // Renewal preserves the same execution token; only a live, uncancelled owner may extend it.
 func RenewCrawlTaskLease(ctx context.Context, id uint64, token string, lease time.Duration) error {
-	now := time.Now()
+	now := time.Now().UTC()
 	result := DB.WithContext(ctx).Model(&taskmodel.CrawlTask{}).
 		Where("id = ? AND status = ? AND run_token = ? AND cancelled = ? AND lease_until > ?", id, taskmodel.StatusRunning, token, false, now).
 		Update("lease_until", now.Add(lease))
@@ -66,13 +66,13 @@ func CancelCrawlTask(ctx context.Context, db *gorm.DB, id uint64) (taskmodel.Cra
 	}
 	var out taskmodel.CrawlTask
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.First(&out, id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&out, id).Error; err != nil {
 			return err
 		}
 		if out.Status.IsTerminal() {
 			return nil
 		}
-		now := time.Now()
+		now := time.Now().UTC()
 		updates := map[string]any{"cancelled": true}
 		if out.Status == taskmodel.StatusPending || out.Status == taskmodel.StatusQueued {
 			updates["status"] = taskmodel.StatusCancelled

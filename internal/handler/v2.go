@@ -1,14 +1,20 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorelay/internal/connector"
 	"gorelay/internal/contract"
 	"gorelay/internal/mcpserver"
+	"gorelay/internal/pipeline"
 	"gorelay/internal/repository"
 	taskmodel "gorelay/internal/task"
 	"gorm.io/gorm"
@@ -54,11 +60,11 @@ func (h V2Handler) MetricsSummary(c *gin.Context) {
 		return
 	}
 	type row struct {
-		HitType       string  `json:"hit_type"`
-		Runs          int64   `json:"runs"`
-		AvgLatencyMS  float64 `json:"avg_latency_ms"`
-		TotalSaved    int64   `json:"total_saved"`
-		DriftCount    int64   `json:"drift_count"`
+		HitType      string  `json:"hit_type"`
+		Runs         int64   `json:"runs"`
+		AvgLatencyMS float64 `json:"avg_latency_ms"`
+		TotalSaved   int64   `json:"total_saved"`
+		DriftCount   int64   `json:"drift_count"`
 	}
 	var grouped []row
 	err := h.Service.DB.WithContext(c.Request.Context()).
@@ -75,11 +81,47 @@ func (h V2Handler) MetricsSummary(c *gin.Context) {
 	var degradedTotal int64
 	_ = h.Service.DB.WithContext(c.Request.Context()).Model(&connector.Connector{}).Where("status = ?", connector.StatusDegraded).Count(&degradedTotal).Error
 
+	type canaryCount struct {
+		Status string `json:"status"`
+		Count  int64  `json:"count"`
+	}
+	var canaryRows []canaryCount
+	_ = h.Service.DB.WithContext(c.Request.Context()).
+		Model(&connector.CanaryCheckRun{}).
+		Select("status, COUNT(*) AS count").
+		Where("checked_at >= ?", time.Now().UTC().Add(-24*time.Hour)).
+		Group("status").
+		Scan(&canaryRows).Error
+	canarySummary := map[string]int64{}
+	for _, cr := range canaryRows {
+		canarySummary[cr.Status] = cr.Count
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"connectors_total":    connectorTotal,
 		"connectors_degraded": degradedTotal,
 		"by_hit_type":         grouped,
+		"canary_24h":          canarySummary,
 	})
+}
+
+func (h V2Handler) ListCanaryRuns(c *gin.Context) {
+	if h.Service == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "connector service unavailable"})
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 200 {
+			limit = n
+		}
+	}
+	runs, err := h.Service.ListCanaryRuns(c.Request.Context(), c.Query("source_id"), limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"runs": runs})
 }
 
 func (h V2Handler) ListDriftEvents(c *gin.Context) {
@@ -107,11 +149,11 @@ func (h V2Handler) GetJob(c *gin.Context) {
 	}
 	res, err := h.Service.BuildJobResponse(c.Request.Context(), jobID, c.Query("cursor"), "")
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		resourceError(c, http.StatusNotFound, err)
 		return
 	}
 	var events []taskmodel.TaskEvent
-	_ = repository.DB.WithContext(c.Request.Context()).Where("task_id = ?", jobID).Order("id ASC").Limit(50).Find(&events).Error
+	_ = h.Service.DB.WithContext(c.Request.Context()).Where("task_id = ?", jobID).Order("id ASC").Limit(50).Find(&events).Error
 	c.JSON(http.StatusOK, gin.H{"job": res, "events": events})
 }
 
@@ -122,6 +164,17 @@ func (h V2Handler) ReadEvidence(c *gin.Context) {
 	}
 	ref := strings.TrimSpace(c.Query("ref"))
 	query := strings.TrimSpace(c.Query("query"))
+	if strings.HasPrefix(ref, "cap_") {
+		page, err := h.Service.CaptureEvidence(c.Request.Context(), connector.CaptureEvidenceInput{
+			CaptureRefs: []string{ref}, Query: query, AuthProfile: c.Query("auth_profile"),
+		})
+		if err != nil {
+			resourceError(c, http.StatusBadRequest, err)
+			return
+		}
+		c.JSON(http.StatusOK, page)
+		return
+	}
 	rawSources := strings.TrimSpace(c.Query("source_ids"))
 	var sourceIDs []string
 	if rawSources != "" {
@@ -131,12 +184,60 @@ func (h V2Handler) ReadEvidence(c *gin.Context) {
 			}
 		}
 	}
+	if _, limited := contract.CallerFromContext(c.Request.Context()); limited {
+		if ref != "" {
+			resourceError(c, http.StatusForbidden, contract.ErrForbidden)
+			return
+		}
+		page, err := h.Service.CaptureEvidence(c.Request.Context(), connector.CaptureEvidenceInput{
+			Query: query, SourceIDs: sourceIDs, AuthProfile: c.Query("auth_profile"),
+		})
+		if err != nil {
+			resourceError(c, http.StatusBadRequest, err)
+			return
+		}
+		c.JSON(http.StatusOK, page)
+		return
+	}
 	page, err := h.Service.Pipeline.SearchEvidence(c.Request.Context(), sourceIDs, query, ref, c.Query("cursor"), 10, "")
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, page)
+}
+
+func parseExportOptions(c *gin.Context) (pipeline.ExportOptions, error) {
+	var opts pipeline.ExportOptions
+	if raw := strings.TrimSpace(c.Query("after_id")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			return opts, errors.New("invalid after_id")
+		}
+		opts.AfterID = v
+	}
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return opts, errors.New("limit must be a positive integer")
+		}
+		opts.Limit = v
+	}
+	return opts, nil
+}
+
+func writeExportHeaders(c *gin.Context, res pipeline.ExportResult) {
+	c.Header("X-GoRelay-Exported-Rows", strconv.Itoa(res.ExportedRows))
+	if res.Truncated {
+		c.Header("X-GoRelay-Truncated", "true")
+		c.Header("X-GoRelay-Next-After-ID", strconv.FormatUint(res.NextAfterID, 10))
+		c.Header("X-GoRelay-Total-Rows", strconv.FormatInt(res.TotalRows, 10))
+		q := c.Request.URL.Query()
+		q.Set("after_id", strconv.FormatUint(res.NextAfterID, 10))
+		c.Header("Link", "<"+c.Request.URL.Path+"?"+q.Encode()+">; rel=\"next\"")
+	} else {
+		c.Header("X-GoRelay-Truncated", "false")
+	}
 }
 
 func (h V2Handler) ExportSource(c *gin.Context) {
@@ -149,13 +250,23 @@ func (h V2Handler) ExportSource(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "source id is required"})
 		return
 	}
-	format := c.DefaultQuery("format", "json")
-	contentType, body, err := h.Service.Pipeline.ExportRecords(c.Request.Context(), sourceID, 0, format)
+	if err := h.Service.AuthorizeSource(c.Request.Context(), sourceID); err != nil {
+		resourceError(c, http.StatusInternalServerError, err)
+		return
+	}
+	opts, err := parseExportOptions(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.Data(http.StatusOK, contentType, []byte(body))
+	format := c.DefaultQuery("format", "json")
+	res, err := h.Service.Pipeline.ExportRecordsWithOptions(c.Request.Context(), sourceID, 0, format, opts)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	writeExportHeaders(c, res)
+	c.Data(http.StatusOK, res.ContentType, []byte(res.Body))
 }
 
 func (h V2Handler) ExportJob(c *gin.Context) {
@@ -168,13 +279,72 @@ func (h V2Handler) ExportJob(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid job id"})
 		return
 	}
+	if err := h.Service.AuthorizeJob(c.Request.Context(), jobID); err != nil {
+		resourceError(c, http.StatusNotFound, err)
+		return
+	}
 	format := c.DefaultQuery("format", "json")
-	contentType, body, err := h.Service.Pipeline.ExportRecords(c.Request.Context(), "", jobID, format)
+	if encoded := c.Query("view"); encoded != "" {
+		h.exportJobView(c, jobID, format, encoded)
+		return
+	}
+	opts, err := parseExportOptions(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.Data(http.StatusOK, contentType, []byte(body))
+	res, err := h.Service.Pipeline.ExportRecordsWithOptions(c.Request.Context(), "", jobID, format, opts)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	writeExportHeaders(c, res)
+	c.Data(http.StatusOK, res.ContentType, []byte(res.Body))
+}
+
+func resourceError(c *gin.Context, fallback int, err error) {
+	if errors.Is(err, contract.ErrForbidden) {
+		fallback = http.StatusForbidden
+	}
+	c.JSON(fallback, gin.H{"error": err.Error()})
+}
+
+func (h V2Handler) exportJobView(c *gin.Context, jobID uint64, format, encoded string) {
+	if format != "csv" || len(encoded) > base64.RawURLEncoding.EncodedLen(4096) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid csv view definition"})
+		return
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || !json.Valid(raw) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid csv view definition"})
+		return
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	d.DisallowUnknownFields()
+	var query pipeline.RecordQuery
+	if err := d.Decode(&query); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid csv view fields"})
+		return
+	}
+	ctx := c.Request.Context()
+	job, err := h.Service.JobProgress(ctx, jobID, 0)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "job not found"})
+		return
+	}
+	view, err := h.Service.ProjectJobView(ctx, job, query)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	body, err := view.CSV()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not encode csv"})
+		return
+	}
+	c.Header("Content-Disposition", "attachment; filename=gorelay-job-"+strconv.FormatUint(jobID, 10)+".csv")
+	c.Data(http.StatusOK, "text/csv; charset=utf-8", []byte(body))
 }
 
 func (h V2Handler) ListTraces(c *gin.Context) {
@@ -255,7 +425,7 @@ func (h V2Handler) GetTrace(c *gin.Context) {
 		}
 		outboxByTask := make(map[uint64]taskmodel.TaskOutbox, len(taskIDs))
 		var outboxes []taskmodel.TaskOutbox
-		if db.WithContext(c.Request.Context()).Where("task_id IN ?", taskIDs).Find(&outboxes).Error == nil {
+		if db.WithContext(c.Request.Context()).Where("task_id IN ?", taskIDs).Order("dispatch_attempt ASC").Find(&outboxes).Error == nil {
 			for _, ob := range outboxes {
 				outboxByTask[ob.TaskID] = ob
 			}

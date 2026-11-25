@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -100,7 +102,13 @@ func ConfigFromEnv() (Config, error) {
 		}
 		cfg.AuthProfiles = profiles
 	}
-	if sidecarURL := strings.TrimSpace(os.Getenv("GORELAY_BROWSER_CDP_URL")); sidecarURL != "" {
+	if socket := strings.TrimSpace(os.Getenv("GORELAY_BROWSER_SOCKET")); socket != "" {
+		renderer, err := newUnixPageRenderer(socket)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Renderer = renderer
+	} else if sidecarURL := strings.TrimSpace(os.Getenv("GORELAY_BROWSER_CDP_URL")); sidecarURL != "" {
 		renderer, err := NewHTTPPageRenderer(sidecarURL, os.Getenv("GORELAY_BROWSER_CDP_TOKEN"), 2)
 		if err != nil {
 			return cfg, fmt.Errorf("init browser sidecar renderer: %w", err)
@@ -126,6 +134,13 @@ func ConfigFromEnv() (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+func (c *SafeClient) HasIsolatedBrowser() bool {
+	if iso, ok := c.cfg.Renderer.(interface{ IsolatedBrowser() bool }); ok {
+		return iso.IsolatedBrowser()
+	}
+	return false
 }
 
 // SafeClient enforces shared SSRF, robots.txt, rate-limit, circuit-breaker,
@@ -178,13 +193,20 @@ func NewSafeClient(cfg Config) (*SafeClient, error) {
 	if pol.Timeout <= 0 {
 		pol.Timeout = 15 * time.Second
 	}
+	profiles := make(map[string]AuthProfile, len(cfg.AuthProfiles))
+	for k, v := range cfg.AuthProfiles {
+		p, err := normalizeAuthProfile(k, v)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := profiles[p.Name]; exists {
+			return nil, fmt.Errorf("duplicate auth profile id %q", p.Name)
+		}
+		profiles[p.Name] = p
+	}
 	req, err := cfg.RequesterFactory(pol)
 	if err != nil {
 		return nil, err
-	}
-	profiles := make(map[string]AuthProfile, len(cfg.AuthProfiles))
-	for k, v := range cfg.AuthProfiles {
-		profiles[k] = v
 	}
 	return &SafeClient{
 		cfg:       cfg,
@@ -202,8 +224,9 @@ func (c *SafeClient) Close() {
 }
 
 func (c *SafeClient) RegisterAuthProfile(p AuthProfile) error {
-	if strings.TrimSpace(p.Name) == "" {
-		return fmt.Errorf("auth profile name is required")
+	p, err := normalizeAuthProfile(p.Name, p)
+	if err != nil {
+		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -212,6 +235,22 @@ func (c *SafeClient) RegisterAuthProfile(p AuthProfile) error {
 	}
 	c.profiles[p.Name] = p
 	return nil
+}
+
+type AuthProfileInfo struct {
+	ID      string   `json:"id"`
+	Domains []string `json:"domains"`
+}
+
+func (c *SafeClient) AuthProfileInfo() []AuthProfileInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]AuthProfileInfo, 0, len(c.profiles))
+	for id, p := range c.profiles {
+		out = append(out, AuthProfileInfo{ID: id, Domains: append([]string(nil), p.AllowedHosts...)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }
 
 func (c *SafeClient) Fetch(ctx context.Context, req FetchRequest) (acquisition.Response, error) {
@@ -225,17 +264,22 @@ func (c *SafeClient) Fetch(ctx context.Context, req FetchRequest) (acquisition.R
 	}
 
 	opts := acquisition.RequestOptions{
-		Method:  req.Method,
-		URL:     parsed.String(),
-		Headers: cloneStringMap(req.Headers),
-		Body:    req.Body,
+		Method:    req.Method,
+		URL:       parsed.String(),
+		Headers:   cloneStringMap(req.Headers),
+		Body:      req.Body,
+		Stateless: req.Stateless,
 	}
 	if opts.Method == "" {
 		opts.Method = http.MethodGet
 	}
 
 	if req.AuthProfile != "" {
-		if err := c.applyAuthProfile(req.AuthProfile, host, &opts); err != nil {
+		profile, err := c.scopedProfile(req.AuthProfile, parsed)
+		if err != nil {
+			return acquisition.Response{}, err
+		}
+		if err := profile.apply(&opts, parsed); err != nil {
 			return acquisition.Response{}, err
 		}
 	}
@@ -258,6 +302,15 @@ func (c *SafeClient) Fetch(ctx context.Context, req FetchRequest) (acquisition.R
 	}
 
 	resp, err := c.requester.FetchRequest(ctx, opts)
+	if opts.Credentials != nil {
+		opts.Credentials.CleanReceipt(&resp)
+		err = opts.Credentials.CleanError(err)
+		if opts.Credentials.ContainsSecret(resp.Body) ||
+			(resp.OriginalBody != nil && opts.Credentials.ContainsSecret(string(resp.OriginalBody))) {
+			return acquisition.Response{}, &GovernanceError{Code: ErrCodeAuthRequired, Host: host,
+				Message: "upstream response contains a configured credential"}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, acquisition.ErrNotAllowed) {
 			return acquisition.Response{}, &GovernanceError{Code: ErrCodeSSRFBlocked, Message: err.Error(), Host: host, Err: err}
@@ -269,7 +322,7 @@ func (c *SafeClient) Fetch(ctx context.Context, req FetchRequest) (acquisition.R
 	}
 
 	if ct := resp.Receipt.Headers["content-type"]; ct != "" {
-		if ctErr := ValidateContentType(ct); ctErr != nil {
+		if ctErr := ValidateContentTypeWithBody(ct, resp.Body); ctErr != nil {
 			if ge, ok := ctErr.(*GovernanceError); ok {
 				ge.Host = host
 			}
@@ -295,8 +348,11 @@ func (c *SafeClient) Fetch(ctx context.Context, req FetchRequest) (acquisition.R
 
 func (c *SafeClient) Render(ctx context.Context, req RenderRequest) (RenderResult, error) {
 	parsed, err := url.Parse(strings.TrimSpace(req.URL))
-	if err != nil || parsed.Hostname() == "" {
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return RenderResult{}, &GovernanceError{Code: ErrCodeSSRFBlocked, Message: "invalid HTTP(S) target URL", Err: err}
+	}
+	if err := acquisition.CheckPublicURL(parsed); err != nil {
+		return RenderResult{}, &GovernanceError{Code: ErrCodeSSRFBlocked, Message: err.Error(), Host: parsed.Hostname(), Err: err}
 	}
 	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
 	if err := checkAllowedDomains(host, req.AllowedDomains); err != nil {
@@ -307,7 +363,7 @@ func (c *SafeClient) Render(ctx context.Context, req RenderRequest) (RenderResul
 			return RenderResult{}, err
 		}
 	}
-	if err := c.governor.AllowAndWait(ctx, host, 0); err != nil {
+	if err := c.governor.AllowAndWaitBrowser(ctx, host); err != nil {
 		return RenderResult{}, err
 	}
 	if c.cfg.Renderer == nil {
@@ -323,72 +379,47 @@ func (c *SafeClient) Render(ctx context.Context, req RenderRequest) (RenderResul
 	}
 	if res.BlockedReason != "" {
 		ge := &GovernanceError{Code: ErrCodeChallengeBlocked, Message: res.BlockedReason, Host: host}
-		c.governor.RecordBlock(host, ge)
+		c.governor.RecordBrowserBlock(host, ge)
 		return res, ge
+	}
+	if IsCaptchaHTML("text/html", res.HTML) {
+		ge := &GovernanceError{Code: ErrCodeChallengeBlocked, Message: "browser returned a challenge page", Host: host}
+		c.governor.RecordBrowserBlock(host, ge)
+		return RenderResult{}, ge
+	}
+	if int64(len(res.HTML)) > c.cfg.MaxBodyBytes {
+		return RenderResult{}, &GovernanceError{Code: ErrCodeBodyTooLarge, Message: "rendered body exceeds the configured size limit", Host: host}
 	}
 	c.governor.RecordSuccess(host)
 	return res, nil
-}
-
-func (c *SafeClient) applyAuthProfile(name, host string, opts *acquisition.RequestOptions) error {
-	c.mu.Lock()
-	profile, ok := c.profiles[name]
-	c.mu.Unlock()
-	if !ok {
-		return &GovernanceError{Code: ErrCodeAuthRequired, Message: fmt.Sprintf("unknown auth_profile %q", name), Host: host}
-	}
-	domainOK := len(profile.AllowedDomains) == 0
-	for _, d := range profile.AllowedDomains {
-		ld := strings.ToLower(strings.TrimSpace(d))
-		if host == ld || strings.HasSuffix(host, "."+ld) {
-			domainOK = true
-			break
-		}
-	}
-	if !domainOK {
-		return &GovernanceError{
-			Code:    ErrCodeAuthRequired,
-			Message: fmt.Sprintf("auth_profile %q is not permitted for host %q", name, host),
-			Host:    host,
-		}
-	}
-	secret := profile.Secret
-	if secret == "" && profile.EnvVar != "" {
-		secret = os.Getenv(profile.EnvVar)
-	}
-	if secret == "" {
-		return &GovernanceError{
-			Code:    ErrCodeAuthRequired,
-			Message: fmt.Sprintf("auth_profile %q has no secret configured in %s", name, profile.EnvVar),
-			Host:    host,
-		}
-	}
-	if opts.Headers == nil {
-		opts.Headers = make(map[string]string)
-	}
-	if profile.HeaderName != "" {
-		opts.Headers[profile.HeaderName] = profile.HeaderPrefix + secret
-	}
-	if profile.QueryParam != "" {
-		u, err := url.Parse(opts.URL)
-		if err != nil {
-			return err
-		}
-		q := u.Query()
-		q.Set(profile.QueryParam, secret)
-		u.RawQuery = q.Encode()
-		opts.URL = u.String()
-	}
-	return nil
 }
 
 // HTTPPageRenderer connects to an optional external CDP/Playwright Sidecar with
 // strict concurrency bounding via semaphore.
 type HTTPPageRenderer struct {
 	endpoint string
+	socket   string
 	token    string
 	client   *http.Client
 	slots    chan struct{}
+}
+
+func newUnixPageRenderer(socket string) (*HTTPPageRenderer, error) {
+	info, err := os.Stat(socket)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return nil, fmt.Errorf("GORELAY_BROWSER_SOCKET must reference the running sidecar's Unix socket")
+	}
+	renderer, err := NewHTTPPageRenderer("http://browser-sidecar", "", 2)
+	if err != nil {
+		return nil, err
+	}
+	renderer.socket = socket
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	renderer.client.Transport = &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "unix", socket)
+	}}
+	renderer.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return renderer, nil
 }
 
 func NewHTTPPageRenderer(endpoint, token string, maxConcurrent int) (*HTTPPageRenderer, error) {
@@ -407,12 +438,21 @@ func NewHTTPPageRenderer(endpoint, token string, maxConcurrent int) (*HTTPPageRe
 	}, nil
 }
 
+func (r *HTTPPageRenderer) IsolatedBrowser() bool {
+	return r != nil && r.socket != ""
+}
+
 func (r *HTTPPageRenderer) RenderAndSniff(ctx context.Context, in RenderRequest) (RenderResult, error) {
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
 	case <-ctx.Done():
 		return RenderResult{}, ctx.Err()
+	}
+	if r.socket != "" {
+		// The browser protocol carries a target and a wait policy only.
+		in.Headers = nil
+		in.AllowedDomains = nil
 	}
 	payload, err := json.Marshal(in)
 	if err != nil {
@@ -432,10 +472,17 @@ func (r *HTTPPageRenderer) RenderAndSniff(ctx context.Context, in RenderRequest)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&errBody)
+		if msg := strings.TrimSpace(errBody.Error); msg != "" {
+			return RenderResult{}, fmt.Errorf("sidecar renderer returned HTTP %d: %s", resp.StatusCode, msg)
+		}
 		return RenderResult{}, fmt.Errorf("sidecar renderer returned HTTP %d", resp.StatusCode)
 	}
 	var out RenderResult
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32*1024*1024)).Decode(&out); err != nil {
 		return RenderResult{}, err
 	}
 	return out, nil
@@ -522,7 +569,13 @@ func (r *domainReplayRequester) FetchRequest(ctx context.Context, opts acquisiti
 		req.Header.Set(k, v)
 	}
 	t0 := time.Now()
-	resp, err := r.client.Do(req)
+	client := r.client
+	if opts.Credentials != nil {
+		replay := *client
+		replay.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+		client = &replay
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return acquisition.Response{}, err
 	}
@@ -545,8 +598,7 @@ func (r *domainReplayRequester) FetchRequest(ctx context.Context, opts acquisiti
 			hdrs[strings.ToLower(k)] = vals[0]
 		}
 	}
-	return acquisition.Response{
-		Body: string(raw),
+	out := acquisition.Response{
 		Receipt: acquisition.Receipt{
 			Method:       method,
 			RequestedURL: opts.URL,
@@ -557,7 +609,9 @@ func (r *domainReplayRequester) FetchRequest(ctx context.Context, opts acquisiti
 			DurationMS:   time.Since(t0).Milliseconds(),
 			Headers:      hdrs,
 		},
-	}, nil
+	}
+	out.SetHTTPBody(raw)
+	return out, nil
 }
 
 func (r *domainReplayRequester) Close() {

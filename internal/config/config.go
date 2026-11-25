@@ -33,16 +33,17 @@ type MySQLConfig struct {
 }
 
 type RedisConfig struct {
-	Addr            string `mapstructure:"addr"`
-	Password        string `mapstructure:"password"`
-	DB              int    `mapstructure:"db"`
-	Stream          string `mapstructure:"stream"`
-	ConsumerGroup   string `mapstructure:"consumer_group"`
-	ClaimMinIdleMS  int    `mapstructure:"claim_min_idle_ms"`
-	ClaimIntervalMS int    `mapstructure:"claim_interval_ms"`
+	Addr             string `mapstructure:"addr"`
+	Password         string `mapstructure:"password"`
+	DB               int    `mapstructure:"db"`
+	Stream           string `mapstructure:"stream"`
+	ConsumerGroup    string `mapstructure:"consumer_group"`
+	ClaimMinIdleMS   int    `mapstructure:"claim_min_idle_ms"`
+	ClaimIntervalMS  int    `mapstructure:"claim_interval_ms"`
+	QueuedRequeueSec int    `mapstructure:"queued_requeue_sec"`
 }
 
-// PublisherConfig controls the standalone Outbox delivery process.
+// PublisherConfig controls Outbox delivery batches.
 type PublisherConfig struct {
 	BatchSize           int `mapstructure:"batch_size"`
 	PollIntervalMS      int `mapstructure:"poll_interval_ms"`
@@ -71,6 +72,7 @@ func InitConfig() {
 	bindEnvironment()
 	viper.SetDefault("redis.claim_min_idle_ms", 120000)
 	viper.SetDefault("redis.claim_interval_ms", 15000)
+	viper.SetDefault("redis.queued_requeue_sec", 30)
 	viper.SetDefault("publisher.batch_size", 100)
 	viper.SetDefault("publisher.poll_interval_ms", 100)
 	viper.SetDefault("publisher.batch_timeout_seconds", 10)
@@ -116,7 +118,7 @@ func bindEnvironment() {
 		"app.port", "app.proxy", "app.pprof_port",
 		"mysql.dsn", "mysql.max_idle_conns", "mysql.max_open_conns",
 		"redis.addr", "redis.password", "redis.db", "redis.stream", "redis.consumer_group",
-		"redis.claim_min_idle_ms", "redis.claim_interval_ms",
+		"redis.claim_min_idle_ms", "redis.claim_interval_ms", "redis.queued_requeue_sec",
 		"publisher.batch_size", "publisher.poll_interval_ms", "publisher.batch_timeout_seconds",
 		"engine.worker_count", "engine.lua_timeout",
 		"engine.http_timeout_direct", "engine.http_timeout_proxy",

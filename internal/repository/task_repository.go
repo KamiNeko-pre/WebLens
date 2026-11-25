@@ -2,10 +2,14 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	taskmodel "gorelay/internal/task"
 	"gorm.io/gorm"
+	"strings"
 	"time"
 )
 
@@ -69,22 +73,50 @@ func CreateQueuedCrawlTaskWithOutboxOn(
 	if crawlTask == nil {
 		return fmt.Errorf("crawl task is required")
 	}
-	queuedAt := time.Now()
+	queuedAt := time.Now().UTC()
 	crawlTask.Status = taskmodel.StatusQueued
 	crawlTask.QueuedAt = &queuedAt
-	return db.WithContext(ctx).Transaction(
-		func(tx *gorm.DB) error {
-			if err := tx.Create(crawlTask).Error; err != nil {
-				return fmt.Errorf("create queued crawl task: %w", err)
+	writeFn := func(tx *gorm.DB) error {
+		if err := tx.Create(crawlTask).Error; err != nil {
+			return fmt.Errorf("create queued crawl task: %w", err)
+		}
+		outbox := taskmodel.TaskOutbox{TaskID: crawlTask.ID, DispatchAttempt: crawlTask.DispatchAttempt}
+		if err := tx.Create(&outbox).Error; err != nil {
+			return fmt.Errorf("create task outbox: %w", err)
+		}
+		return nil
+	}
+	if crawlTask.InflightDedupKey != nil && strings.TrimSpace(*crawlTask.InflightDedupKey) != "" && db.Dialector.Name() == "mysql" {
+		if db.Statement != nil {
+			if _, isTx := db.Statement.ConnPool.(gorm.TxCommitter); isTx {
+				return db.WithContext(ctx).Transaction(writeFn)
 			}
-			var outbox taskmodel.TaskOutbox
-			outbox.TaskID = crawlTask.ID
-			if err := tx.Create(&outbox).Error; err != nil {
-				return fmt.Errorf("create task outbox: %w", err)
+		}
+		sum := sha256.Sum256([]byte(*crawlTask.InflightDedupKey))
+		lockName := fmt.Sprintf("gorelay:dk:%x", sum[:16])
+		return db.WithContext(ctx).Connection(func(connDB *gorm.DB) error {
+			var got sql.NullInt64
+			if err := connDB.Session(&gorm.Session{NewDB: true}).Raw("SELECT GET_LOCK(?, 5)", lockName).Row().Scan(&got); err != nil {
+				return fmt.Errorf("acquire dedup lock: %w", err)
 			}
-			return nil
-		},
-	)
+			if !got.Valid || got.Int64 != 1 {
+				return fmt.Errorf("acquire dedup lock timed out")
+			}
+			defer func() {
+				relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer relCancel()
+				var released sql.NullInt64
+				relErr := connDB.Session(&gorm.Session{NewDB: true}).WithContext(relCtx).Raw("SELECT RELEASE_LOCK(?)", lockName).Row().Scan(&released)
+				if relErr != nil || !released.Valid || released.Int64 != 1 {
+					if rawConn, ok := connDB.Statement.ConnPool.(*sql.Conn); ok && rawConn != nil {
+						_ = rawConn.Raw(func(any) error { return driver.ErrBadConn })
+					}
+				}
+			}()
+			return connDB.Session(&gorm.Session{NewDB: true}).Transaction(writeFn)
+		})
+	}
+	return db.WithContext(ctx).Transaction(writeFn)
 }
 
 func GetCrawlTask(ctx context.Context, id uint64) (taskmodel.CrawlTask, error) {

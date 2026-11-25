@@ -1,6 +1,6 @@
-//go:build !windows
+//go:build !windows && !linux
 
-package main
+package luaprocess
 
 import (
 	"os"
@@ -12,6 +12,7 @@ type containerChildIsolation struct{}
 
 func (containerChildIsolation) Close()                         {}
 func (containerChildIsolation) Err() error                     { return nil }
+func (containerChildIsolation) Wait(cmd *exec.Cmd) error       { return cmd.Wait() }
 func isolateChild(*os.Process, uint64) (childIsolation, error) { return containerChildIsolation{}, nil }
 
 func prepareChildCmd(cmd *exec.Cmd) {

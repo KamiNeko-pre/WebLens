@@ -10,6 +10,8 @@ import (
 type HandlerOptions struct {
 	DisableCatalogHints  bool
 	DisableQueryPushdown bool
+	V3Only               bool
+	CaptureOnly          bool
 }
 
 type disableCatalogHintsKey struct{}

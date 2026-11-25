@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 
 	"net"
 	"net/http"
@@ -12,6 +13,72 @@ import (
 	"strings"
 	"testing"
 )
+
+type credentialTestTransport func(*http.Request) (*http.Response, error)
+
+func (f credentialTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestAuthenticatedRedirectKeepsCredentialsInScope(t *testing.T) {
+	const token = "fixture-credential-v3"
+	for _, tc := range []struct {
+		name string
+		url  string
+	}{
+		{"different site", "https://archive.example.net/final"},
+		{"outside host allowlist", "https://cdn.example.com/final"},
+		{"HTTP downgrade", "http://api.example.com/final"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := NewPublicFetcher(Policy{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			hops := 0
+			f.client.Transport = credentialTestTransport(func(req *http.Request) (*http.Response, error) {
+				hops++
+				reply := &http.Response{
+					Request: req, StatusCode: http.StatusFound, Header: make(http.Header), Body: http.NoBody,
+				}
+				switch hops {
+				case 1:
+					reply.Header.Set("Location", "/same")
+				case 2:
+					reply.Header.Set("Location", tc.url+"?access_key="+token)
+				case 3:
+					reply.Header.Set("Location", "https://api.example.com/return")
+				default:
+					reply.StatusCode = http.StatusOK
+					reply.Body = io.NopCloser(strings.NewReader("complete"))
+				}
+				gotHeader := req.Header.Get("X-Api-Key")
+				if hops <= 2 && gotHeader != token {
+					t.Fatal("credential missing on same-origin HTTPS request")
+				}
+				if hops > 2 && (gotHeader != "" || req.Header.Get("Authorization") != "" ||
+					req.Header.Get("Cookie") != "" || req.URL.Query().Has("access_key") ||
+					strings.Contains(req.Header.Get("Referer"), token)) {
+					t.Fatal("credential survived redirect outside the allowed site or HTTPS scope")
+				}
+				return reply, nil
+			})
+			scope := &CredentialScope{
+				AllowsHost: func(host string) bool { return host == "api.example.com" || host == "archive.example.net" },
+				Headers:    []string{"X-Api-Key"}, QueryParam: "access_key", Secret: token,
+			}
+			res, err := f.FetchRequest(t.Context(), RequestOptions{
+				URL:         "https://api.example.com/start?access_key=" + token,
+				Headers:     map[string]string{"X-Api-Key": token, "Authorization": "Bearer " + token, "Cookie": "session=" + token},
+				Credentials: scope,
+			})
+			if err != nil || res.Receipt.Status != http.StatusOK || hops != 4 {
+				t.Fatalf("redirect sequence incomplete: hops=%d status=%d", hops, res.Receipt.Status)
+			}
+		})
+	}
+}
 
 func TestReceiptSerializationKeepsHTTPDiagnosticsWithoutSessionValues(t *testing.T) {
 	for _, header := range []string{"set-cookie", "x-csrf-token"} {

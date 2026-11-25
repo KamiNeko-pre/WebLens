@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"gorelay/internal/connector"
 	"gorelay/internal/contract"
 )
 
@@ -26,7 +27,43 @@ type Backend interface {
 	SearchEvidence(context.Context, SearchEvidenceInput) (SearchEvidenceOutput, error)
 }
 
+type captureBackend interface {
+	FetchPage(context.Context, connector.FetchPageInput) (connector.FetchPageOutput, error)
+	CaptureEvidence(context.Context, connector.CaptureEvidenceInput) (connector.CaptureEvidenceOutput, error)
+}
+
+type searchBackend interface {
+	SearchEnabled() bool
+	Search(context.Context, connector.SearchInput) (connector.SearchOutput, error)
+}
+
+type workflowBackend interface {
+	Probe(context.Context, ProbeInput) (ProbeOutput, error)
+	Deploy(context.Context, DeployInput) (ExecutionOutput, error)
+	Status(context.Context, StatusInput) (StatusOutput, error)
+	RunSource(context.Context, RunSourceInput) (RunSourceOutput, error)
+}
+
 var defaultRecovery = map[string][]string{
+	"gorelay_fetch": {
+		"Provide a valid public HTTP(S) url or an existing capture_ref.",
+		"If plain HTTP is blocked (403/JS shell), retry with use_browser=\"always\" when browser_sidecar=on, or locate an HTML/JSON/RSS alternative for binary files.",
+	},
+	"gorelay_evidence": {
+		"Pass capture_refs from gorelay_fetch or gorelay_run_source, content_sha256s, or a text query.",
+	},
+	"gorelay_probe": {
+		"Provide a valid public HTTP(S) url or bare domain. Pass use_browser=\"always\" for dynamic SPA shells or detect_api=false for fast static inspection.",
+	},
+	"gorelay_deploy": {
+		"Include output_schema (required unless rollback_to is set) alongside api_spec or lua_code, run dry_run=true first, then commit with dry_run=false.",
+	},
+	"gorelay_status": {
+		"Pass job_id to poll an active job, or source_id/domain/keyword to inspect stored connectors and canary health.",
+	},
+	"gorelay_run_source": {
+		"Pass source_id with required params, or job_id to project filtered rows, groups, or a signed CSV export.",
+	},
 	"gorelay_list_sources": {
 		"Provide exact domain/url/kind filters or omit all fields to browse active connectors.",
 		"Use gorelay_probe_source on discovered public URLs if no matching connector exists; for unknown targets, run a kind=discovery connector first.",
@@ -53,6 +90,9 @@ var defaultRecovery = map[string][]string{
 }
 
 func failure(err error, name, code string) *ToolFailure {
+	if errors.Is(err, contract.ErrForbidden) {
+		return &ToolFailure{Code: "FORBIDDEN", Message: contract.ErrForbidden.Error(), Details: map[string]any{"status_code": 403}}
+	}
 	var known *ToolFailure
 	if errors.As(err, &known) {
 		return known
@@ -74,11 +114,12 @@ var compactOutputSchema = map[string]any{
 }
 
 var propertyEnums = map[string][]any{
-	"kind":        {"data", "discovery"},
-	"executor":    {"http_api", "lua_sandbox"},
-	"use_browser": {"auto", "always", "never"},
-	"pagination":  {"none", "page", "offset", "cursor"},
-	"op":          {"eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "prefix", "suffix", "regex"},
+	"kind":          {"data", "discovery"},
+	"executor":      {"http_api", "lua_sandbox"},
+	"use_browser":   {"auto", "always", "never"},
+	"pagination":    {"none", "page", "offset", "cursor"},
+	"export_format": {"json", "csv", "markdown"},
+	"op":            {"eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "prefix", "suffix", "regex"},
 }
 
 func attachSchemaEnums(s *jsonschema.Schema, parentProp string) {
@@ -91,6 +132,9 @@ func attachSchemaEnums(s *jsonschema.Schema, parentProp string) {
 		}
 		if enums, ok := propertyEnums[name]; ok && prop.Type == "string" {
 			prop.Enum = enums
+			if name == "op" && parentProp == "filter" {
+				prop.Enum = []any{"eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "regex"}
+			}
 		} else if name == "type" && parentProp == "fields" && prop.Type == "string" {
 			prop.Enum = []any{"string", "number", "integer", "boolean", "string_array"}
 		}
@@ -227,8 +271,33 @@ func extractOutputFieldSpecs(schema any) []string {
 
 func buildLiveInstructionsWithOptions(ctx context.Context, backend Backend, opts HandlerOptions) string {
 	baseInstr := serverInstructions
+	_, hasWorkflow := backend.(workflowBackend)
+	if opts.V3Only && opts.CaptureOnly {
+		return "GoRelay Web-Fetch reads public URLs as Markdown, JSON, or text (up to 65536 bytes per call) and archives captured bodies.\n" +
+			"Given a URL, call gorelay_fetch (pass focus to prioritize matching sections, or follow next_offset with capture_ref to read remaining content). " +
+			"Use capture_ref with gorelay_evidence to verify exact literal or regex quotes."
+	}
+	v3 := opts.V3Only && hasWorkflow
+	maxConnectors, maxInstructionsBytes := 20, 2048
+	if v3 {
+		maxConnectors, maxInstructionsBytes = 8, 1228
+		search, browser := "off", "off"
+		if web, ok := backend.(searchBackend); ok && web.SearchEnabled() {
+			search = "on"
+		}
+		if real, ok := backend.(ConnectorBackend); ok && real.Service.SafeClient.HasIsolatedBrowser() {
+			browser = "on"
+		}
+		baseInstr = "GoRelay fetches web pages, keeps evidence, and runs versioned connectors.\n" +
+			"Capabilities: search=" + search + ", browser_sidecar=" + browser + ".\n" +
+			"Given a URL, call gorelay_fetch. Use capture_ref with gorelay_evidence to check exact text. " +
+			"For repeat collection, call gorelay_probe, then gorelay_deploy for a dry run and again with dry_run=false. " +
+			"Use gorelay_run_source with an active source_id and params. For long jobs, poll gorelay_status and call gorelay_run_source with the returned job_id and desired view. " +
+			"Use gorelay_status to discover sources and auth profiles."
+	}
 	if opts.DisableQueryPushdown {
 		baseInstr = serverInstructionsNoPushdown
+		maxConnectors, maxInstructionsBytes = 20, 2048
 	}
 	if backend == nil || opts.DisableCatalogHints || isCatalogHintsDisabled(ctx) {
 		return baseInstr
@@ -238,19 +307,28 @@ func buildLiveInstructionsWithOptions(ctx context.Context, backend Backend, opts
 	}
 	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	page, err := backend.ListSources(qctx, ListSourcesInput{PageSize: 20, FreshnessTTLSec: 3600})
+	page, err := backend.ListSources(qctx, ListSourcesInput{PageSize: maxConnectors, FreshnessTTLSec: 3600})
 	if err != nil {
 		return baseInstr
 	}
 	var b strings.Builder
 	b.WriteString(baseInstr)
+	if real, ok := backend.(ConnectorBackend); ok && v3 && !opts.DisableQueryPushdown {
+		for _, p := range real.Service.AuthorizedAuthProfiles(ctx) {
+			line := fmt.Sprintf("\nAuth profile %s: %s", p.ID, strings.Join(p.Domains, ", "))
+			if b.Len()+len(line)+120 > maxInstructionsBytes {
+				break
+			}
+			b.WriteString(line)
+		}
+	}
 	if page.Total == 0 || len(page.Connectors) == 0 {
 		b.WriteString("\n\nActive connectors (0): none yet.")
 		return b.String()
 	}
-	fmt.Fprintf(&b, "\n\nActive connectors (%d of %d):", len(page.Connectors), page.Total)
-	const maxInstructionsBytes = 2048
-	for i, c := range page.Connectors {
+	b.WriteString("\n\nActive connectors:")
+	shown := 0
+	for _, c := range page.Connectors {
 		kind := c.Kind
 		if kind == "" {
 			kind = "data"
@@ -271,12 +349,13 @@ func buildLiveInstructionsWithOptions(ctx context.Context, backend Backend, opts
 		}
 		line := fmt.Sprintf("\n- %s [%s, %s, %d rows, %s]%s%s url=%s",
 			c.SourceID, kind, c.Executor, c.CachedRecords, freshStr, paramStr, fieldStr, c.URLPattern)
-		if b.Len()+len(line)+24 > maxInstructionsBytes && i > 0 {
-			fmt.Fprintf(&b, "\n- ... (+%d more)", len(page.Connectors)-i)
+		if b.Len()+len(line)+40 > maxInstructionsBytes {
 			break
 		}
 		b.WriteString(line)
+		shown++
 	}
+	fmt.Fprintf(&b, "\nShowing %d/%d total.", shown, page.Total)
 	return b.String()
 }
 
@@ -289,29 +368,30 @@ func NewServerWithContext(ctx context.Context, backend Backend) *mcp.Server {
 }
 
 func newServerWithInstructions(backend Backend, instructions string, schemaCache *mcp.SchemaCache, tracer *TraceStore, opts HandlerOptions) *mcp.Server {
-	server := mcp.NewServer(&mcp.Implementation{Name: "gorelay", Version: "2.0.0"}, &mcp.ServerOptions{
+	version := "2.0.0"
+	if opts.V3Only {
+		version = "3.3.0"
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "gorelay", Version: version}, &mcp.ServerOptions{
 		Instructions: instructions,
 		SchemaCache:  schemaCache,
 	})
-	noPush := opts.DisableQueryPushdown
-	listDesc := "Lists stored connectors and cached row counts. Skip if Active connectors in server instructions already lists your target."
-	deployDesc := "Creates or updates a connector (pass api_spec object for JSON APIs, or Lua script in spec_or_code for HTML), validates before publishing, persists cleaned rows, and returns a receipt or query/queries view. Pass rollback_to to restore a prior version."
-	runDesc := "Queries a stored connector (defaults to instant 1h cache hit, 0 HTTP) with deduplicated data.snapshot_refs. Pass query or queries for server-side filtering/sorting/grouping/URL extraction, or target_url+force_refresh=true for an isolated read-only URL check."
-	jobDesc := "Polls or cancels an in-flight job by job_id, or queries cached rows by source_id."
-	if opts.DisableCatalogHints {
-		listDesc = "Lists stored connectors, params, schemas, and cached row counts."
+	if !opts.V3Only {
+		registerLegacyTools(server, backend, opts)
 	}
-	if noPush {
-		deployDesc = "Creates or updates a connector (pass api_spec object for JSON APIs, or Lua script in spec_or_code for HTML), validates before publishing, persists cleaned rows, and returns paginated structured rows (mode='page'). Pass rollback_to to restore a prior version."
-		runDesc = "Runs a stored connector (defaults to instant 1h cache hit, 0 HTTP) and returns paginated structured rows (mode='page' with next_cursor when truncated), or target_url+force_refresh=true for an isolated read-only URL check."
-		jobDesc = "Polls or cancels an in-flight job by job_id, or paginates stored structured rows using job_id (or source_id) and cursor."
+	if captures, ok := backend.(captureBackend); ok {
+		register(server, "gorelay_fetch", "Reads a public URL as focused Markdown, JSON or text and archives its captured body. Follow next_offset with capture_ref for stable paging.", true, false, captures.FetchPage)
+		register(server, "gorelay_evidence", "Verifies a literal substring or explicit regex in a captured body, returning its original excerpt and capture provenance.", true, false, captures.CaptureEvidence)
 	}
-	register(server, "gorelay_list_sources", listDesc, true, false, backend.ListSources)
-	register(server, "gorelay_probe_source", "Checks robots.txt/SSRF safety on a public URL, detects JSON APIs, and extracts sample DOM selectors.", true, false, backend.ProbeSource)
-	register(server, "gorelay_deploy_and_run", deployDesc, false, noPush, backend.DeployAndRun)
-	register(server, "gorelay_run_connector", runDesc, false, noPush, backend.RunConnector)
-	register(server, "gorelay_get_job_data", jobDesc, false, noPush, backend.GetJobData)
-	register(server, "gorelay_search_evidence", "Searches archived raw response bodies by keyword within source_ids, or reads a compact excerpt by snapshot_ref. Do not call merely to retrieve snapshot_ref.", true, false, backend.SearchEvidence)
+	if web, ok := backend.(searchBackend); ok && web.SearchEnabled() {
+		register(server, "gorelay_search", "Searches the web and optionally fetches up to five results anonymously.", false, false, web.Search)
+	}
+	if flow, ok := backend.(workflowBackend); ok && !opts.CaptureOnly {
+		register(server, "gorelay_probe", "Inspect an HTTP source or discover same-site links from a domain. Returns a short-lived probe_ref for connector validation.", true, false, flow.Probe)
+		register(server, "gorelay_deploy", "Dry run a new connector by default. Pass dry_run=false to publish the validated version, or rollback_to to restore a previous version.", false, false, flow.Deploy)
+		register(server, "gorelay_status", "List connector metadata or poll a job without downloading results.", true, false, flow.Status)
+		register(server, "gorelay_run_source", "Run a stored connector or retrieve a completed job's filtered rows, groups, or CSV.", false, false, flow.RunSource)
+	}
 
 	server.AddResource(&mcp.Resource{
 		URI:         "gorelay://catalog",
@@ -342,6 +422,7 @@ func newServerWithInstructions(backend Backend, instructions string, schemaCache
 			result, err := next(ctx, method, req)
 			call, isCall := req.(*mcp.CallToolRequest)
 			toolResult, isResult := result.(*mcp.CallToolResult)
+			isResult = isResult && toolResult != nil
 			if method == "tools/call" && isCall && isResult && toolResult.IsError && toolResult.StructuredContent == nil {
 				var messages []string
 				for _, content := range toolResult.Content {
@@ -403,6 +484,28 @@ func newServerWithInstructions(backend Backend, instructions string, schemaCache
 		}
 	})
 	return server
+}
+
+func registerLegacyTools(server *mcp.Server, backend Backend, opts HandlerOptions) {
+	noPush := opts.DisableQueryPushdown
+	listDesc := "Lists stored connectors and cached row counts. Skip if Active connectors in server instructions already lists your target."
+	deployDesc := "Creates or updates a connector (pass api_spec object for JSON APIs, or Lua script in spec_or_code for HTML), validates before publishing, persists cleaned rows, and returns a receipt or query/queries view. Pass rollback_to to restore a prior version."
+	runDesc := "Queries a stored connector (defaults to instant 1h cache hit, 0 HTTP) with deduplicated data.snapshot_refs. Pass query or queries for server-side filtering/sorting/grouping/URL extraction, or target_url+force_refresh=true for an isolated read-only URL check."
+	jobDesc := "Polls or cancels an in-flight job by job_id, or queries cached rows by source_id."
+	if opts.DisableCatalogHints {
+		listDesc = "Lists stored connectors, params, schemas, and cached row counts."
+	}
+	if noPush {
+		deployDesc = "Creates or updates a connector (pass api_spec object for JSON APIs, or Lua script in spec_or_code for HTML), validates before publishing, persists cleaned rows, and returns paginated structured rows (mode='page'). Pass rollback_to to restore a prior version."
+		runDesc = "Runs a stored connector (defaults to instant 1h cache hit, 0 HTTP) and returns paginated structured rows (mode='page' with next_cursor when truncated), or target_url+force_refresh=true for an isolated read-only URL check."
+		jobDesc = "Polls or cancels an in-flight job by job_id, or paginates stored structured rows using job_id (or source_id) and cursor."
+	}
+	register(server, "gorelay_list_sources", listDesc, true, false, backend.ListSources)
+	register(server, "gorelay_probe_source", "Checks robots.txt/SSRF safety on a public URL, detects JSON APIs, and extracts sample DOM selectors.", true, false, backend.ProbeSource)
+	register(server, "gorelay_deploy_and_run", deployDesc, false, noPush, backend.DeployAndRun)
+	register(server, "gorelay_run_connector", runDesc, false, noPush, backend.RunConnector)
+	register(server, "gorelay_get_job_data", jobDesc, false, noPush, backend.GetJobData)
+	register(server, "gorelay_search_evidence", "Searches archived raw response bodies by keyword within source_ids, or reads a compact excerpt by snapshot_ref. Do not call merely to retrieve snapshot_ref.", true, false, backend.SearchEvidence)
 }
 
 type requestBaseURLKey struct{}

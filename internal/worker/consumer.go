@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/redis/go-redis/v9"
+	"gorelay/internal/queue"
 )
 
 // Consumer reads new messages assigned to one Consumer Group member.
@@ -52,6 +54,21 @@ func (consumer *Consumer) Run(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
+			if consumer.config.DurableDispatch {
+				if redis.HasErrorPrefix(err, "NOGROUP") {
+					err = queue.EnsureStreamGroup(ctx, consumer.client, consumer.config.Stream, consumer.config.Group)
+					if err == nil {
+						continue
+					}
+				}
+				log.Printf("retrying stream %s: %v", consumer.config.Stream, err)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Second):
+					continue
+				}
+			}
 			return fmt.Errorf("read stream %q (group %q, consumer %q): %w", consumer.config.Stream, consumer.config.Group, consumer.config.Consumer, err)
 		}
 		for _, stream := range streams {

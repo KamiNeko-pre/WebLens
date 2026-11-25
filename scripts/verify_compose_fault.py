@@ -36,6 +36,7 @@ import urllib.request
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
+LEGACY_COMPOSE_YML = os.path.join(REPO_ROOT, "docker-compose.legacy.yml")
 OVERRIDE_YML = os.path.join(SCRIPT_DIR, "compose.b2.override.yml")
 WORKER2_NAME = "gorelay-b2-worker2"
 
@@ -148,7 +149,7 @@ def run_cmd(cmd, cwd=REPO_ROOT, check=True):
 
 
 def compose_container(service_name):
-    res = run_cmd(["docker", "compose", "ps", "-q", service_name])
+    res = run_cmd(["docker", "compose", "-f", LEGACY_COMPOSE_YML, "ps", "-q", service_name])
     cid = (res.stdout.strip().splitlines() or [""])[0]
     if not cid:
         raise RuntimeError(f"no running container found for compose service {service_name}")
@@ -383,7 +384,7 @@ def main():
         run_cmd(["docker", "rm", "-f", WORKER2_NAME], check=False)
         print("1) Rebuilding & starting 6-container Compose stack with B2 override...")
         run_cmd([
-            "docker", "compose", "-f", "docker-compose.yml", "-f", OVERRIDE_YML,
+            "docker", "compose", "-f", LEGACY_COMPOSE_YML, "-f", OVERRIDE_YML,
             "up", "-d", "--build", "--force-recreate", "app", "worker", "publisher", "lua-runner",
         ])
         wait_http_health(60)
@@ -533,7 +534,7 @@ def main():
             run_cmd(["docker", "unpause", worker1_cid], check=False)
         run_cmd(["docker", "rm", "-f", WORKER2_NAME], check=False)
         print("Restoring normal 6-container Compose configuration...")
-        run_cmd(["docker", "compose", "up", "-d", "--force-recreate", "app", "worker", "publisher", "lua-runner"], check=False)
+        run_cmd(["docker", "compose", "-f", LEGACY_COMPOSE_YML, "up", "-d", "--force-recreate", "app", "worker", "publisher", "lua-runner"], check=False)
 
 
 if __name__ == "__main__":

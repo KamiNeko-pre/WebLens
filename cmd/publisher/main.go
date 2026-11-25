@@ -6,14 +6,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
+	"go.uber.org/zap"
 	"gorelay/internal/config"
 	"gorelay/internal/logger"
 	"gorelay/internal/queue"
 	"gorelay/internal/repository"
 	"gorelay/internal/service"
-	"go.uber.org/zap"
 )
 
 func main() {
@@ -51,33 +50,5 @@ func runPublisherLoop(
 	publish func(context.Context, int) (int, error),
 	log *zap.Logger,
 ) error {
-	if cfg.BatchSize <= 0 || cfg.PollIntervalMS <= 0 || cfg.BatchTimeoutSeconds <= 0 {
-		return fmt.Errorf("publisher batch size, interval and timeout must be positive")
-	}
-	ticker := time.NewTicker(time.Duration(cfg.PollIntervalMS) * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		batchCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.BatchTimeoutSeconds)*time.Second)
-		count, err := publish(batchCtx, cfg.BatchSize)
-		cancel()
-		if ctx.Err() != nil {
-			return nil
-		}
-		if err != nil {
-			log.Error("Outbox batch failed; unpublished rows will be retried", zap.Int("published_count", count), zap.Error(err))
-		} else if count > 0 {
-			log.Info("Outbox batch published", zap.Int("published_count", count))
-			if count >= cfg.BatchSize {
-				continue
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
+	return service.RunTaskPublisher(ctx, cfg, publish, log)
 }

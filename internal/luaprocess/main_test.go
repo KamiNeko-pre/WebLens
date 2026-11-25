@@ -1,13 +1,16 @@
-package main
+package luaprocess
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"gorelay/internal/programrunner"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +19,32 @@ import (
 	"gorelay/internal/engine"
 	"gorelay/internal/fetchgov"
 )
+
+func TestLinuxChildRSSBudgetStopsChild(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux RSS accounting")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sleep", "10")
+	prepareChildCmd(cmd)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := isolateChild(cmd.Process, 1)
+	if err != nil {
+		killProcessTree(cmd)
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	waitErr := guard.Wait(cmd)
+	if waitErr == nil || ctx.Err() != nil || !errors.Is(guard.Err(), errChildMemoryBudget) {
+		t.Fatalf("expected RSS enforcement before deadline: wait=%v guard=%v ctx=%v", waitErr, guard.Err(), ctx.Err())
+	}
+}
 
 func TestRunnerHTTPAuthAndHostBudgetCaps(t *testing.T) {
 	called := false

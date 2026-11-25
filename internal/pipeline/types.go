@@ -70,7 +70,7 @@ type JobRecordHit struct {
 	JobID       uint64    `json:"job_id" gorm:"not null;uniqueIndex:idx_job_record_hit,priority:1;index:idx_job_hit_seq,priority:1"`
 	RecordID    uint64    `json:"record_id" gorm:"not null;uniqueIndex:idx_job_record_hit,priority:2;index"`
 	Seq         int       `json:"seq" gorm:"not null;default:0;index:idx_job_hit_seq,priority:2"`
-	SnapshotRef string    `json:"snapshot_ref,omitempty" gorm:"size:64"`
+	SnapshotRef string    `json:"snapshot_ref,omitempty" gorm:"size:64;index"`
 	Provenance  string    `json:"provenance,omitempty" gorm:"size:24"`
 	CreatedAt   time.Time `json:"created_at"`
 }
@@ -78,12 +78,12 @@ type JobRecordHit struct {
 func (JobRecordHit) TableName() string { return "job_record_hits" }
 
 type DriftDiagnosis struct {
-	Code        string         `json:"code"`
-	Reason      string         `json:"reason"`
-	FailedRows  int            `json:"failed_rows"`
-	TotalRows   int            `json:"total_rows"`
-	SampleRow   map[string]any `json:"sample_row,omitempty"`
-	HTTPStatus  int            `json:"http_status,omitempty"`
+	Code       string         `json:"code"`
+	Reason     string         `json:"reason"`
+	FailedRows int            `json:"failed_rows"`
+	TotalRows  int            `json:"total_rows"`
+	SampleRow  map[string]any `json:"sample_row,omitempty"`
+	HTTPStatus int            `json:"http_status,omitempty"`
 }
 
 type IngestInput struct {
@@ -96,16 +96,23 @@ type IngestInput struct {
 	AllowEmptyBatch  bool
 	RequireNonEmpty  bool
 	SkipMinRows      bool
+	StageOnly        bool
 	SnapshotDir      string
+	TargetURL        string
+	AuthProfileID    string
+	UseCaptureEvents bool
+	StagedCaptures   []StagedCapture
 }
 
 type IngestResult struct {
-	InputRows         int             `json:"input_rows"`
-	SavedRows         int             `json:"saved_rows"`
-	MatchedRows       int             `json:"matched_rows"`
-	SkippedDuplicates int             `json:"skipped_duplicates"`
-	SnapshotRefs      []string        `json:"snapshot_refs,omitempty"`
-	Drift             *DriftDiagnosis `json:"drift,omitempty"`
+	InputRows          int             `json:"input_rows"`
+	SavedRows          int             `json:"saved_rows"`
+	MatchedRows        int             `json:"matched_rows"`
+	SkippedDuplicates  int             `json:"skipped_duplicates"`
+	DroppedInvalidRows int             `json:"dropped_invalid_rows,omitempty"`
+	SnapshotRefs       []string        `json:"snapshot_refs,omitempty"`
+	RedundantBlobKeys  []string        `json:"-"`
+	Drift              *DriftDiagnosis `json:"drift,omitempty"`
 }
 
 type QueryView struct {

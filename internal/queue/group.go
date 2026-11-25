@@ -31,7 +31,11 @@ func EnsureConsumerGroup(ctx context.Context) error {
 		return fmt.Errorf("redis consumer group is required")
 	}
 
-	err := Client.XGroupCreateMkStream(ctx, stream, group, "0").Err()
+	return EnsureStreamGroup(ctx, Client, stream, group)
+}
+
+func EnsureStreamGroup(ctx context.Context, client *redis.Client, stream, group string) error {
+	err := client.XGroupCreateMkStream(ctx, stream, group, "0").Err()
 	if err == nil || redis.HasErrorPrefix(err, "BUSYGROUP") {
 		return nil
 	}

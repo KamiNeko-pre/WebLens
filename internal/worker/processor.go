@@ -20,12 +20,16 @@ import (
 	"go.uber.org/zap"
 )
 
-var activeCancels sync.Map // map[uint64]context.CancelFunc
+type taskCancellation struct {
+	cancel context.CancelFunc
+}
+
+var activeCancels sync.Map // map[uint64]*taskCancellation
 
 // CancelActiveTask cancels an in-flight local task execution immediately.
 func CancelActiveTask(taskID uint64) bool {
-	if fn, ok := activeCancels.Load(taskID); ok {
-		fn.(context.CancelFunc)()
+	if attempt, ok := activeCancels.Load(taskID); ok {
+		attempt.(*taskCancellation).cancel()
 		return true
 	}
 	return false
@@ -74,6 +78,10 @@ func (processor *Processor) process(ctx context.Context, message redis.XMessage,
 		return ctx.Err()
 	}
 	defer func() { <-processor.gate }()
+	attempt, err := dispatchAttempt(message)
+	if err != nil {
+		return err
+	}
 	loadCtx, stopLoad := context.WithTimeout(ctx, 5*time.Second)
 	crawlTask, err := loadCrawlTaskFromMessage(loadCtx, message)
 	stopLoad()
@@ -82,6 +90,9 @@ func (processor *Processor) process(ctx context.Context, message redis.XMessage,
 	}
 	if crawlTask.TraceID != "" {
 		ctx = contract.WithTraceID(ctx, crawlTask.TraceID)
+	}
+	if attempt != max(1, crawlTask.DispatchAttempt) {
+		return processor.ack(ctx, message.ID)
 	}
 	if crawlTask.Status.IsTerminal() {
 		if err := processor.ack(ctx, message.ID); err != nil {
@@ -107,6 +118,9 @@ func (processor *Processor) process(ctx context.Context, message redis.XMessage,
 	token, err := repository.ClaimCrawlTask(claimCtx, crawlTask, leaseDuration, reclaim)
 	stopClaim()
 	if errors.Is(err, repository.ErrTaskTransitionConflict) {
+		if processor.config.DurableDispatch {
+			return processor.ack(ctx, message.ID)
+		}
 		// Another attempt owns the task. Keep this message pending; recovery
 		// will ACK it after terminal commit or adopt it after lease expiry.
 		return nil
@@ -116,9 +130,14 @@ func (processor *Processor) process(ctx context.Context, message redis.XMessage,
 	}
 	crawlTask.RunToken = token
 	processor.recordEvent(ctx, crawlTask.ID, taskmodel.EventStageClaimed, taskmodel.EventLevelInfo, "claimed", "Worker 已获取任务租约")
+	acked := processor.config.DurableDispatch && processor.ack(ctx, message.ID) == nil
+	if acked {
+		processor.recordEvent(ctx, crawlTask.ID, taskmodel.EventStageAcked, taskmodel.EventLevelInfo, "acked", "MySQL 租约已提交，Redis 唤醒消息已确认")
+	}
 	execCtx, cancel := context.WithCancel(ctx)
-	activeCancels.Store(crawlTask.ID, cancel)
-	defer activeCancels.Delete(crawlTask.ID)
+	runCancel := &taskCancellation{cancel: cancel}
+	activeCancels.Store(crawlTask.ID, runCancel)
+	defer activeCancels.CompareAndDelete(crawlTask.ID, runCancel)
 	if !executionDeadline.IsZero() {
 		var deadlineCancel context.CancelFunc
 		execCtx, deadlineCancel = context.WithDeadline(execCtx, executionDeadline)
@@ -156,11 +175,13 @@ func (processor *Processor) process(ctx context.Context, message redis.XMessage,
 	}
 	commitCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
-	if err := repository.CompleteCrawlTask(commitCtx, crawlTask.ID, status, failureCode, lastError, time.Now(), token, persist); err != nil {
+	if err := repository.CompleteCrawlTask(commitCtx, crawlTask.ID, status, failureCode, lastError, time.Now().UTC(), token, persist); err != nil {
 		return fmt.Errorf("complete task %d: %w", crawlTask.ID, err)
 	}
-	if err := processor.ack(ctx, message.ID); err != nil {
-		return err
+	if !acked {
+		if err := processor.ack(ctx, message.ID); err != nil {
+			return err
+		}
 	}
 	if status == taskmodel.StatusSucceeded {
 		processor.recordEvent(ctx, crawlTask.ID, taskmodel.EventStageMySQLCommitted, taskmodel.EventLevelInfo, "mysql_committed", "结果快照与任务状态已提交")
@@ -168,7 +189,9 @@ func (processor *Processor) process(ctx context.Context, message redis.XMessage,
 	} else {
 		processor.recordEvent(ctx, crawlTask.ID, taskmodel.EventStageMySQLCommitted, taskmodel.EventLevelInfo, "mysql_committed", "失败状态与错误信息已提交")
 	}
-	processor.recordEvent(ctx, crawlTask.ID, taskmodel.EventStageAcked, taskmodel.EventLevelInfo, "acked", "Redis 消息已确认")
+	if !acked {
+		processor.recordEvent(ctx, crawlTask.ID, taskmodel.EventStageAcked, taskmodel.EventLevelInfo, "acked", "Redis 消息已确认")
+	}
 	if logger.Log != nil && crawlTask.TraceID != "" {
 		logger.Log.Debug("worker task finished",
 			zap.String("trace_id", crawlTask.TraceID),

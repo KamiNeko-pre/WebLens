@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"gorelay/internal/config"
+	taskmodel "gorelay/internal/task"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -27,29 +28,29 @@ func PublishTask(ctx context.Context, taskID uint64) (string, error) {
 	return messageID, nil
 }
 
-// PublishTasksBatch pipelines multiple XADD calls in a single Redis round-trip.
-func PublishTasksBatch(ctx context.Context, taskIDs []uint64) ([]string, error) {
+// PublishTaskDispatches pipelines generation-tagged wake-ups in a single Redis round-trip.
+func PublishTaskDispatches(ctx context.Context, outboxes []taskmodel.TaskOutbox) ([]string, error) {
 	if Client == nil {
 		return nil, fmt.Errorf("redis client is not initialized")
 	}
-	if len(taskIDs) == 0 {
+	if len(outboxes) == 0 {
 		return nil, nil
 	}
 	streamName := config.Get().Redis.Stream
 	pipe := Client.Pipeline()
-	cmds := make([]*redis.StringCmd, len(taskIDs))
-	for i, taskID := range taskIDs {
+	cmds := make([]*redis.StringCmd, len(outboxes))
+	for i, outbox := range outboxes {
 		cmds[i] = pipe.XAdd(ctx, &redis.XAddArgs{
 			Stream: streamName,
-			Values: map[string]any{"task_id": taskID},
+			Values: map[string]any{"task_id": outbox.TaskID, "dispatch_attempt": outbox.DispatchAttempt},
 		})
 	}
 	_, execErr := pipe.Exec(ctx)
-	ids := make([]string, len(taskIDs))
+	ids := make([]string, len(outboxes))
 	for i, cmd := range cmds {
 		id, err := cmd.Result()
 		if err != nil {
-			return ids[:i], fmt.Errorf("publish task %d: %w", taskIDs[i], err)
+			return ids[:i], fmt.Errorf("publish task %d: %w", outboxes[i].TaskID, err)
 		}
 		ids[i] = id
 	}

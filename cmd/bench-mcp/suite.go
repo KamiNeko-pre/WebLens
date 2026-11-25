@@ -453,6 +453,7 @@ func openEphemeralSuiteDB(rawDSN string) (*gorm.DB, func(), error) {
 	}
 	c.DBName = ""
 	c.ParseTime = true
+	c.Loc = time.UTC
 	admin, err := gorm.Open(mysql.Open(c.FormatDSN()), &gorm.Config{
 		TranslateError: true,
 		Logger:         logger.Default.LogMode(logger.Silent),

@@ -1,4 +1,4 @@
-package main
+package luaprocess
 
 import (
 	"bufio"
@@ -351,6 +351,9 @@ func handleChildHTTPFrame(
 		return httpReplyFrame{OK: true, Response: resp}
 
 	case "render":
+		if reqMeta.AuthProfile != "" {
+			return httpReplyFrame{ErrorCode: fetchgov.ErrCodeRendererUnavailable, Error: "browser rendering is unavailable for authenticated connectors"}
+		}
 		if gov == nil {
 			return httpReplyFrame{ErrorCode: fetchgov.ErrCodeRendererUnavailable, Error: "host SafeClient unavailable"}
 		}

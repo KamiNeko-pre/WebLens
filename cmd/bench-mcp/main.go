@@ -20,6 +20,7 @@ import (
 	"gorelay/internal/engine"
 	"gorelay/internal/evalfixtures"
 	"gorelay/internal/fetchgov"
+	"gorelay/internal/luaprocess"
 	"gorelay/internal/mcpserver"
 	"gorelay/internal/pipeline"
 	"gorelay/internal/probe"
@@ -47,7 +48,13 @@ type BenchReport struct {
 }
 
 func main() {
-	mode := flag.String("mode", "sim", "Benchmark mode: sim (self-contained offline), live (real HTTP MCP server), or suite (full MySQL+Redis benchmark suite)")
+	for _, arg := range os.Args[1:] {
+		if arg == "-child" {
+			luaprocess.Main(os.Args[1:])
+			return
+		}
+	}
+	mode := flag.String("mode", "sim", "Benchmark mode: sim (self-contained offline), live (real HTTP MCP server), suite (full MySQL+Redis benchmark suite), or v3-rigor (dual-track v3 rigor benchmarks)")
 	endpoint := flag.String("mcp", "http://127.0.0.1:8080/mcp", "Live MCP endpoint for -mode live")
 	targetURL := flag.String("target-url", "", "Public JSON API URL to probe/deploy/reuse in -mode live")
 	sourceID := flag.String("source-id", "", "Optional connector source_id for -mode live (default auto-generated)")
@@ -64,6 +71,17 @@ func main() {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(suiteRep)
+		return
+	}
+	if *mode == "v3-rigor" {
+		rigorRep, err := runV3RigorSuite(context.Background(), *mysqlDSN, *redisAddr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rigorRep)
 		return
 	}
 

@@ -251,4 +251,26 @@ return true, {items = all}
 	if !strings.Contains(string(csvBody), "v3.7.4") {
 		t.Fatalf("expected release v3.7.4 in CSV export, got %s", string(csvBody[:min(len(csvBody), 400)]))
 	}
+
+	// Verify /mcp/v3 exposes 6 v3 tools and /mcp/v3-raw exposes only gorelay_fetch + gorelay_evidence.
+	v3Client := mcp.NewClient(&mcp.Implementation{Name: "eval-v3-probe", Version: "3.3.0"}, nil)
+	v3Sess, err := v3Client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: baseURL + "/mcp/v3"}, nil)
+	if err != nil {
+		t.Fatalf("connect /mcp/v3: %v", err)
+	}
+	defer v3Sess.Close()
+	v3Tools, err := v3Sess.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil || len(v3Tools.Tools) != 6 {
+		t.Fatalf("expected 6 tools on /mcp/v3, got %d err=%v", len(v3Tools.Tools), err)
+	}
+	rawClient := mcp.NewClient(&mcp.Implementation{Name: "eval-v3raw-probe", Version: "3.3.0"}, nil)
+	rawSess, err := rawClient.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: baseURL + "/mcp/v3-raw"}, nil)
+	if err != nil {
+		t.Fatalf("connect /mcp/v3-raw: %v", err)
+	}
+	defer rawSess.Close()
+	rawTools, err := rawSess.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil || len(rawTools.Tools) != 2 {
+		t.Fatalf("expected 2 tools on /mcp/v3-raw, got %d err=%v", len(rawTools.Tools), err)
+	}
 }

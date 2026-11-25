@@ -281,6 +281,8 @@ type EvalServer struct {
 	Counters *evalCounters
 	FullTr   *mcpserver.TraceStore
 	AblTr    *mcpserver.TraceStore
+	V3Tr     *mcpserver.TraceStore
+	V3RawTr  *mcpserver.TraceStore
 	Cleanup  func()
 }
 
@@ -343,12 +345,21 @@ func buildEvalServer(db *gorm.DB, snapDir string, cfg EvalHarnessConfig) (*EvalS
 
 	tracerFull := mcpserver.NewTraceStore(512)
 	tracerAbl := mcpserver.NewTraceStore(512)
+	tracerV3 := mcpserver.NewTraceStore(512)
+	tracerV3Raw := mcpserver.NewTraceStore(512)
 
 	backend := mcpserver.ConnectorBackend{Service: svc}
 	mcpFull := mcpserver.NewHandlerWithOptions(backend, cfg.PublicBaseURL, tracerFull, mcpserver.HandlerOptions{})
 	mcpAbl := mcpserver.NewHandlerWithOptions(backend, cfg.PublicBaseURL, tracerAbl, mcpserver.HandlerOptions{
 		DisableCatalogHints:  true,
 		DisableQueryPushdown: true,
+	})
+	mcpV3 := mcpserver.NewHandlerWithOptions(backend, cfg.PublicBaseURL, tracerV3, mcpserver.HandlerOptions{
+		V3Only: true,
+	})
+	mcpV3Raw := mcpserver.NewHandlerWithOptions(backend, cfg.PublicBaseURL, tracerV3Raw, mcpserver.HandlerOptions{
+		V3Only:      true,
+		CaptureOnly: true,
 	})
 
 	gin.SetMode(gin.ReleaseMode)
@@ -370,6 +381,8 @@ func buildEvalServer(db *gorm.DB, snapDir string, cfg EvalHarnessConfig) (*EvalS
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpFull)
 	mux.Handle("/mcp-ablation", mcpAbl)
+	mux.Handle("/mcp/v3", mcpV3)
+	mux.Handle("/mcp/v3-raw", mcpV3Raw)
 	mux.Handle("/internal/checkpoints/", svc.Hub)
 	mux.Handle("/api/v1/", apiEngine)
 	mux.HandleFunc("/_replay", bank.serveHTTP)
@@ -386,7 +399,15 @@ func buildEvalServer(db *gorm.DB, snapDir string, cfg EvalHarnessConfig) (*EvalS
 			}
 			tracerFull.Reset()
 			tracerAbl.Reset()
+			tracerV3.Reset()
+			tracerV3Raw.Reset()
 			counters.resetCounts()
+		}
+		if r.URL.Query().Get("reset_traces") == "1" {
+			tracerFull.Reset()
+			tracerAbl.Reset()
+			tracerV3.Reset()
+			tracerV3Raw.Reset()
 		}
 		if r.URL.Query().Get("reset") == "1" {
 			counters.resetCounts()
@@ -409,6 +430,10 @@ func buildEvalServer(db *gorm.DB, snapDir string, cfg EvalHarnessConfig) (*EvalS
 		snap["mcp_ablation_summary"] = tracerAbl.Summary()
 		snap["mcp_full_traces"] = tracerFull.Snapshot(200)
 		snap["mcp_ablation_traces"] = tracerAbl.Snapshot(200)
+		snap["mcp_v3_summary"] = tracerV3.Summary()
+		snap["mcp_v3_raw_summary"] = tracerV3Raw.Summary()
+		snap["mcp_v3_traces"] = tracerV3.Snapshot(200)
+		snap["mcp_v3_raw_traces"] = tracerV3Raw.Snapshot(200)
 		writeJSON(w, http.StatusOK, snap)
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -426,6 +451,8 @@ func buildEvalServer(db *gorm.DB, snapDir string, cfg EvalHarnessConfig) (*EvalS
 		Counters: counters,
 		FullTr:   tracerFull,
 		AblTr:    tracerAbl,
+		V3Tr:     tracerV3,
+		V3RawTr:  tracerV3Raw,
 		Cleanup:  cleanup,
 	}, nil
 }
@@ -438,6 +465,7 @@ func resetEvalDB(ctx context.Context, db *gorm.DB, svc *connector.Service, snapD
 	info := map[string]any{}
 	for _, tbl := range []string{
 		"job_record_hits", "source_records", "snapshot_blobs",
+		"snapshot_chunks", "url_snapshot_cache", "capture_events", "content_blobs",
 		"execution_metrics", "drift_events", "connector_versions",
 		"connectors", "task_events", "task_outboxes", "crawl_tasks",
 	} {
@@ -654,7 +682,7 @@ func runServe(listen, dsn, extRunnerURL string) error {
 		defer cancel()
 		_ = srv.Shutdown(shCtx)
 	}()
-	log.Printf("eval-mcp listening on %s (MCP: /mcp, Ablation: /mcp-ablation, Shared Replay: /_replay, Remote Runner: %s)", publicBaseURL, runnerURL)
+	log.Printf("eval-mcp listening on %s (MCP: /mcp, V3: /mcp/v3, V3-Raw: /mcp/v3-raw, Ablation: /mcp-ablation, Shared Replay: /_replay, Remote Runner: %s)", publicBaseURL, runnerURL)
 	err = srv.Serve(ln)
 	if err == http.ErrServerClosed {
 		return nil

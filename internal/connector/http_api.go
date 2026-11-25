@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -122,11 +123,17 @@ func executeHTTPAPIWithFetch(
 			break
 		}
 
+		body := expandTemplate(spec.BodyTemplate, params, state, spec.Pagination, false)
+		headers, err := prepareAPIHeaders(spec.Headers, method, body)
+		if err != nil {
+			return allRows, allEvidence, err
+		}
+
 		resp, err := fetchFn(ctx, fetchgov.FetchRequest{
 			URL:         targetURL,
 			Method:      method,
-			Headers:     spec.Headers,
-			Body:        expandTemplate(spec.BodyTemplate, params, state, spec.Pagination, false),
+			Headers:     headers,
+			Body:        body,
 			AuthProfile: authProfile,
 		})
 		if err != nil {
@@ -180,6 +187,9 @@ func executeHTTPAPIWithFetch(
 
 func buildAPIURL(spec APISpec, params map[string]any, state apiCursorState) (string, error) {
 	expanded := expandTemplate(spec.URLTemplate, params, state, spec.Pagination, true)
+	if unresolved := findUnresolvedPlaceholders(expanded); len(unresolved) > 0 {
+		return "", fmt.Errorf("unresolved template placeholder(s) %v in url_template; pass matching keys in params (both {param} and {{param}} placeholders are supported)", unresolved)
+	}
 	u, err := url.Parse(expanded)
 	if err != nil {
 		return "", fmt.Errorf("invalid expanded url_template: %w", err)
@@ -195,26 +205,71 @@ func buildAPIURL(spec APISpec, params map[string]any, state apiCursorState) (str
 		if paramName == "" {
 			paramName = "page"
 		}
-		if !strings.Contains(spec.URLTemplate, "{page}") {
+		if !hasPlaceholder(spec.URLTemplate, "page") {
 			q.Set(paramName, strconv.Itoa(state.Page))
 		}
 	case "offset":
 		if paramName == "" {
 			paramName = "offset"
 		}
-		if !strings.Contains(spec.URLTemplate, "{offset}") {
+		if !hasPlaceholder(spec.URLTemplate, "offset") {
 			q.Set(paramName, strconv.Itoa(state.Offset))
 		}
 	case "cursor":
 		if paramName == "" {
 			paramName = "cursor"
 		}
-		if state.Cursor != "" && !strings.Contains(spec.URLTemplate, "{cursor}") {
+		if state.Cursor != "" && !hasPlaceholder(spec.URLTemplate, "cursor") {
 			q.Set(paramName, state.Cursor)
 		}
 	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
+}
+
+func hasPlaceholder(tpl, name string) bool {
+	return strings.Contains(tpl, "{"+name+"}") || strings.Contains(tpl, "{{"+name+"}}")
+}
+
+func findUnresolvedPlaceholders(s string) []string {
+	var found []string
+	seen := make(map[string]bool)
+	for i := 0; i < len(s); i++ {
+		if s[i] != '{' {
+			continue
+		}
+		double := i+1 < len(s) && s[i+1] == '{'
+		start := i + 1
+		if double {
+			start = i + 2
+		}
+		end := start
+		for end < len(s) {
+			c := s[end]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+				end++
+				continue
+			}
+			break
+		}
+		if end == start || end >= len(s) || s[end] != '}' {
+			continue
+		}
+		tokenEnd := end + 1
+		if double {
+			if tokenEnd >= len(s) || s[tokenEnd] != '}' {
+				continue
+			}
+			tokenEnd++
+		}
+		tok := s[i:tokenEnd]
+		if !seen[tok] {
+			seen[tok] = true
+			found = append(found, tok)
+		}
+		i = tokenEnd - 1
+	}
+	return found
 }
 
 func expandTemplate(tpl string, params map[string]any, state apiCursorState, pagMode string, escapeQuery bool) string {
@@ -228,18 +283,22 @@ func expandTemplate(tpl string, params map[string]any, state apiCursorState, pag
 		}
 		return raw
 	}
+	replaceKey := func(name, replacement string) {
+		out = strings.ReplaceAll(out, "{{"+name+"}}", replacement)
+		out = strings.ReplaceAll(out, "{"+name+"}", replacement)
+	}
 	// Only let declarative pagination state own {page}/{offset}/{cursor} when
 	// pagination is active; when pagination is "none", caller params own them.
 	switch strings.ToLower(strings.TrimSpace(pagMode)) {
 	case "page":
-		out = strings.ReplaceAll(out, "{page}", val(strconv.Itoa(state.Page)))
+		replaceKey("page", val(strconv.Itoa(state.Page)))
 	case "offset":
-		out = strings.ReplaceAll(out, "{offset}", val(strconv.Itoa(state.Offset)))
+		replaceKey("offset", val(strconv.Itoa(state.Offset)))
 	case "cursor":
-		out = strings.ReplaceAll(out, "{cursor}", val(state.Cursor))
+		replaceKey("cursor", val(state.Cursor))
 	}
 	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", val(fmt.Sprint(v)))
+		replaceKey(k, val(fmt.Sprint(v)))
 	}
 	return out
 }
@@ -270,7 +329,7 @@ func extractAPIRows(root any, spec APISpec, sourceURL string) ([]map[string]any,
 		var ok bool
 		target, ok = evalJSONPointer(root, spec.ItemsPath)
 		if !ok {
-			return nil, fmt.Errorf("items_path %q not found in API JSON", spec.ItemsPath)
+			return nil, fmt.Errorf("items_path %q not found in API JSON (%s)", spec.ItemsPath, describeJSONRoot(root))
 		}
 	}
 	var items []any
@@ -380,4 +439,76 @@ func evalJSONPointer(node any, ptr string) (any, bool) {
 		}
 	}
 	return cur, true
+}
+
+func isValidHTTPHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if isAlpha || isDigit {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func prepareAPIHeaders(raw map[string]string, method, body string) (map[string]string, error) {
+	out := make(map[string]string, len(raw)+1)
+	hasContentType := false
+	for k, v := range raw {
+		if !isValidHTTPHeaderName(k) {
+			return nil, fmt.Errorf("invalid HTTP header field name %q in api_spec.headers; use plain ASCII header names without quotes or whitespace", k)
+		}
+		if strings.EqualFold(k, "Content-Type") {
+			hasContentType = true
+		}
+		out[k] = v
+	}
+	if !hasContentType && strings.TrimSpace(body) != "" && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) {
+		trimmed := strings.TrimSpace(body)
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			out["Content-Type"] = "application/json"
+		} else if strings.Contains(trimmed, "=") && !strings.ContainsAny(trimmed, "\r\n<>") {
+			out["Content-Type"] = "application/x-www-form-urlencoded"
+		}
+	}
+	return out, nil
+}
+
+func describeJSONRoot(root any) string {
+	var parts []string
+	switch v := root.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if len(keys) > 12 {
+			keys = append(keys[:12], "...")
+		}
+		parts = append(parts, fmt.Sprintf("root object keys: [%s]", strings.Join(keys, ", ")))
+	case []any:
+		parts = append(parts, fmt.Sprintf("root array(len=%d); use items_path=\"\"", len(v)))
+	default:
+		parts = append(parts, fmt.Sprintf("root type: %T", root))
+	}
+	if raw, err := json.Marshal(root); err == nil {
+		s := string(raw)
+		if len(s) > 220 {
+			s = s[:220] + "..."
+		}
+		parts = append(parts, "preview: "+s)
+	}
+	return strings.Join(parts, "; ")
 }

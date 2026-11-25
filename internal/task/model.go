@@ -22,13 +22,14 @@ type CrawlTask struct {
 	LatencyMS         int64      `json:"latency_ms" gorm:"not null;default:0"`
 	Cancelled         bool       `json:"cancelled" gorm:"not null;default:false"`
 	ExecutionDeadline *time.Time `json:"execution_deadline,omitempty"`
-	Status            Status     `json:"status" gorm:"type:varchar(20);not null;index"`
+	Status            Status     `json:"status" gorm:"type:varchar(20);not null;index;index:idx_task_queue_scan,priority:1"`
 	RetryCount        int        `json:"retry_count" gorm:"not null;default:0"`
+	DispatchAttempt   uint32     `json:"dispatch_attempt" gorm:"not null;default:1"`
 	RunToken          string     `json:"-" gorm:"type:varchar(32);not null;default:''"`
 	LeaseUntil        *time.Time `json:"lease_until,omitempty" gorm:"index"`
 	FailureCode       string     `json:"failure_code,omitempty" gorm:"type:varchar(64)"`
 	LastError         string     `json:"last_error,omitempty" gorm:"type:text"`
-	QueuedAt          *time.Time `json:"queued_at,omitempty"`
+	QueuedAt          *time.Time `json:"queued_at,omitempty" gorm:"index:idx_task_queue_scan,priority:2"`
 	StartedAt         *time.Time `json:"started_at,omitempty"`
 	FinishedAt        *time.Time `json:"finished_at,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`

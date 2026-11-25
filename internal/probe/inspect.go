@@ -3,12 +3,133 @@ package probe
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
+	"golang.org/x/net/publicsuffix"
 	"gorelay/internal/contract"
 )
+
+const (
+	maxSiteLinks       = 24
+	maxSummaryFields   = 80
+	maxSampleRowFields = 24
+)
+
+type scoredSiteLink struct {
+	link  SiteLink
+	score int
+	order int
+}
+
+func discoverSiteLinks(body, pageURL, query string) []SiteLink {
+	base, err := url.Parse(pageURL)
+	if err != nil || base.Hostname() == "" {
+		return nil
+	}
+	site, err := publicsuffix.EffectiveTLDPlusOne(strings.ToLower(base.Hostname()))
+	if err != nil {
+		site = strings.ToLower(base.Hostname())
+	}
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
+	if err != nil {
+		return nil
+	}
+	query = strings.ToLower(strings.TrimSpace(query))
+	queryTerms := strings.Fields(query)
+	seen := make(map[string]bool)
+	var candidates []scoredSiteLink
+	order := 0
+	doc.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
+		href, _ := a.Attr("href")
+		target, err := base.Parse(strings.TrimSpace(href))
+		if err != nil || (target.Scheme != "https" && target.Scheme != "http") || target.User != nil {
+			return
+		}
+		host := strings.ToLower(target.Hostname())
+		if host != site && !strings.HasSuffix(host, "."+site) {
+			return
+		}
+		if host == strings.ToLower(base.Hostname()) && target.Path == base.Path && target.RawQuery == base.RawQuery {
+			return
+		}
+		target.Fragment, target.RawFragment = "", ""
+		address := target.String()
+		label := strings.Join(strings.Fields(a.Text()), " ")
+		if len(address) > 512 || seen[address] {
+			return
+		}
+		haystack := strings.ToLower(label + " " + address)
+		if query != "" && !strings.Contains(haystack, query) {
+			if len(queryTerms) <= 1 {
+				return
+			}
+			for _, term := range queryTerms {
+				if !strings.Contains(haystack, term) {
+					return
+				}
+			}
+		}
+		seen[address] = true
+		score := scoreLinkStructure(a, target, label)
+		candidates = append(candidates, scoredSiteLink{
+			link:  SiteLink{URL: address, Label: truncateRunes(label, 100)},
+			score: score,
+			order: order,
+		})
+		order++
+	})
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		return candidates[i].order < candidates[j].order
+	})
+	if len(candidates) > maxSiteLinks {
+		candidates = candidates[:maxSiteLinks]
+	}
+	links := make([]SiteLink, 0, len(candidates))
+	for _, c := range candidates {
+		links = append(links, c.link)
+	}
+	return links
+}
+
+func scoreLinkStructure(a *goquery.Selection, target *url.URL, label string) int {
+	score := 0
+	if a.ParentsFiltered("main, article, [role='main']").Length() > 0 {
+		score += 20
+	}
+	if a.ParentsFiltered("header, nav, footer").Length() > 0 {
+		score -= 15
+	}
+	segs := 0
+	for _, seg := range strings.Split(strings.Trim(target.Path, "/"), "/") {
+		if seg != "" {
+			segs++
+		}
+	}
+	if segs >= 2 {
+		score += 10
+	} else if segs == 1 {
+		score += 4
+	}
+	if utf8.RuneCountInString(label) >= 2 {
+		score += 5
+	}
+	return score
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes])
+}
 
 // SummarizeJSON inspects JSON structure and infers record array path, scalar fields, and pagination hints.
 func SummarizeJSON(raw []byte) (*JSONSummary, error) {
@@ -25,7 +146,7 @@ func SummarizeJSON(raw []byte) (*JSONSummary, error) {
 		sum.ItemsPath = ""
 		sum.ItemCount = len(root)
 		if first := firstObjectRow(root); first != nil {
-			sum.Fields, sum.SampleRow = summarizeObject(first)
+			sum.Fields, sum.SampleRow, sum.TotalFields = summarizeObject(first)
 		}
 		return sum, nil
 	case map[string]any:
@@ -36,11 +157,11 @@ func SummarizeJSON(raw []byte) (*JSONSummary, error) {
 			sum.ItemsPath = path
 			sum.ItemCount = len(arr)
 			if first := firstObjectRow(arr); first != nil {
-				sum.Fields, sum.SampleRow = summarizeObject(first)
+				sum.Fields, sum.SampleRow, sum.TotalFields = summarizeObject(first)
 			}
 			return sum, nil
 		}
-		sum.Fields, sum.SampleRow = summarizeObject(root)
+		sum.Fields, sum.SampleRow, sum.TotalFields = summarizeObject(root)
 		return sum, nil
 	default:
 		sum.RootType = fmt.Sprintf("%T", val)
@@ -82,26 +203,51 @@ func firstObjectRow(arr []any) map[string]any {
 	return nil
 }
 
-func summarizeObject(obj map[string]any) (map[string]string, map[string]any) {
-	fields := make(map[string]string)
-	sample := make(map[string]any)
-	keys := make([]string, 0, len(obj))
-	for k := range obj {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+// summarizeObject separates domain-agnostic schema inventory (up to 80 keys)
+// from compact sample values (up to 24 high-signal scalars) so wide JSON rows
+// never lose informative fields to alphabetical truncation.
+func summarizeObject(obj map[string]any) (map[string]string, map[string]any, int) {
+	total := len(obj)
+	fields := make(map[string]string, minInt(total, maxSummaryFields))
+	sample := make(map[string]any, minInt(total, maxSampleRowFields))
 
-	limit := 20
-	if len(keys) < limit {
-		limit = len(keys)
+	var tier0, tier1, tier2 []string
+	for k, v := range obj {
+		switch valueTier(v) {
+		case 0:
+			tier0 = append(tier0, k)
+		case 1:
+			tier1 = append(tier1, k)
+		default:
+			tier2 = append(tier2, k)
+		}
 	}
-	for _, k := range keys[:limit] {
+	sort.Strings(tier0)
+	sort.Strings(tier1)
+	sort.Strings(tier2)
+
+	ordered := make([]string, 0, total)
+	ordered = append(ordered, tier0...)
+	ordered = append(ordered, tier1...)
+	ordered = append(ordered, tier2...)
+
+	fieldLimit := minInt(len(ordered), maxSummaryFields)
+	for _, k := range ordered[:fieldLimit] {
+		fields[k] = inferScalarKind(obj[k])
+	}
+
+	for _, k := range ordered {
+		if len(sample) >= maxSampleRowFields {
+			break
+		}
 		v := obj[k]
-		fields[k] = inferScalarKind(v)
 		switch s := v.(type) {
 		case string:
-			if len(s) > 160 {
-				sample[k] = s[:160] + "..."
+			if strings.TrimSpace(s) == "" {
+				continue
+			}
+			if utf8.RuneCountInString(s) > 160 {
+				sample[k] = truncateRunes(s, 160) + "..."
 			} else {
 				sample[k] = s
 			}
@@ -109,7 +255,38 @@ func summarizeObject(obj map[string]any) (map[string]string, map[string]any) {
 			sample[k] = v
 		}
 	}
-	return fields, sample
+	return fields, sample, total
+}
+
+func valueTier(v any) int {
+	if v == nil {
+		return 2
+	}
+	switch s := v.(type) {
+	case string:
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return 1
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			if strings.HasSuffix(lower, ".png") || strings.HasSuffix(lower, ".jpg") ||
+				strings.HasSuffix(lower, ".jpeg") || strings.HasSuffix(lower, ".webp") ||
+				strings.HasSuffix(lower, ".svg") || strings.HasSuffix(lower, ".gif") {
+				return 1
+			}
+		}
+		return 0
+	case bool, json.Number, float64, int, int64:
+		return 0
+	default:
+		if contract.FieldMatches(v, "string_array") {
+			if arr, ok := v.([]any); ok && len(arr) > 0 {
+				return 0
+			}
+		}
+		return 1
+	}
 }
 
 func inferScalarKind(v any) string {
@@ -137,7 +314,7 @@ func inferScalarKind(v any) string {
 
 func detectPaginationHint(root map[string]any) string {
 	hints := []string{}
-	candidates := []string{"next_cursor", "nextCursor", "cursor", "next_page", "nextPage", "page", "total_pages", "has_more", "next"}
+	candidates := []string{"next_cursor", "nextCursor", "cursor", "next_page", "nextPage", "page", "total_pages", "totalPage", "has_more", "next"}
 	for _, key := range candidates {
 		if _, ok := root[key]; ok {
 			hints = append(hints, key)
@@ -189,6 +366,8 @@ func ExtractEmbeddedJSON(rawHTML string, pageURL string) []CandidateAPI {
 			URL:            pageURL,
 			ContentType:    "application/json",
 			ItemsPath:      sum.ItemsPath,
+			ItemCount:      sum.ItemCount,
+			TotalFields:    sum.TotalFields,
 			PaginationHint: sum.PaginationHint,
 			SampleFields:   sum.Fields,
 			SampleRow:      sum.SampleRow,
@@ -291,6 +470,35 @@ func extractAssignedJSON(scriptText, marker string) (string, bool) {
 	return "", false
 }
 
+// HasAppScriptBundles reports whether rawHTML looks like a hydrated client-side
+// web application (external JS bundles paired with a framework mount root or
+// hydration state) whose dynamic lists/filters may be loaded over XHR/Fetch.
+func HasAppScriptBundles(rawHTML string) bool {
+	lower := strings.ToLower(rawHTML)
+	if !strings.Contains(lower, "<script") || !strings.Contains(lower, "src=") {
+		return false
+	}
+	appMarkers := []string{
+		`id="app"`,
+		`id="root"`,
+		`id="__next"`,
+		`id="__nuxt"`,
+		`data-v-`,
+		`data-reactroot`,
+		`__initial_state__`,
+		`__next_data__`,
+		`__nuxt__`,
+		`__preloaded_state__`,
+		`__app_data__`,
+	}
+	for _, m := range appMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractDOMSummary returns compact repeated selector candidates and checks whether the page is an empty SPA shell.
 func ExtractDOMSummary(rawHTML string) ([]DOMSelectorSample, bool) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(rawHTML))
@@ -312,8 +520,8 @@ func ExtractDOMSummary(rawHTML string) ([]DOMSelectorSample, bool) {
 		var links []string
 		selNodes.Slice(0, minInt(3, cnt)).Each(func(_ int, node *goquery.Selection) {
 			txt := strings.Join(strings.Fields(node.Text()), " ")
-			if len(txt) > 120 {
-				txt = txt[:120] + "..."
+			if utf8.RuneCountInString(txt) > 120 {
+				txt = truncateRunes(txt, 120) + "..."
 			}
 			if txt != "" {
 				texts = append(texts, txt)
@@ -336,9 +544,10 @@ func ExtractDOMSummary(rawHTML string) ([]DOMSelectorSample, bool) {
 	}
 
 	rawLower := strings.ToLower(rawHTML)
-	spaShell := len(visibleText) < 200 && (strings.Contains(rawLower, `id="root"`) ||
+	spaShell := utf8.RuneCountInString(visibleText) < 200 && (strings.Contains(rawLower, `id="root"`) ||
 		strings.Contains(rawLower, `id="app"`) ||
 		strings.Contains(rawLower, `id="__next"`) ||
+		strings.Contains(rawLower, `id="__nuxt"`) ||
 		strings.Contains(rawLower, "enable javascript"))
 	return samples, spaShell
 }

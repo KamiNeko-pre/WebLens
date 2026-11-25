@@ -119,14 +119,34 @@ func TestMCPEndToEndParameterizedCSVVersionHistoryDB(t *testing.T) {
 	})
 
 	var overlapSalary atomic.Int32
+	var luaFetches atomic.Int32
+	longTitle := "Go Engineer " + strings.Repeat("distributed systems ", 16) + "on call"
+	const testProfileSecret = "v3-connector-profile-fixture"
 	overlapSalary.Store(25)
 	cfg := fetchgov.DefaultConfig()
 	cfg.RespectRobots = false
 	cfg.RequestsPerSec = 200
 	cfg.Burst = 200
+	cfg.AuthProfiles = map[string]fetchgov.AuthProfile{
+		"company": {AllowedHosts: []string{"jobs.example.com"}, HeaderName: "X-Api-Key", Secret: testProfileSecret},
+	}
 	cfg.RequesterFactory = func(acquisition.Policy) (fetchgov.Requester, error) {
 		return &routerStubRequester{fn: func(_ context.Context, opts acquisition.RequestOptions) (acquisition.Response, error) {
 			u, _ := url.Parse(opts.URL)
+			if u.Path == "/demo-lua" {
+				if opts.Headers["X-Api-Key"] != testProfileSecret || !opts.Stateless {
+					return acquisition.Response{}, errors.New("connector did not use its bound auth profile")
+				}
+				luaFetches.Add(1)
+				body := `<html><main><div class="title">` + longTitle + `</div><div class="team">=Infra</div><div class="title">Python Intern</div><div class="team">Python</div><div class="title">Go Developer</div><div class="team">=Infra</div></main></html>`
+				if u.Query().Get("page") == "2" {
+					body = `<html><main><div class="title">Ruby Intern</div><div class="team">Ruby</div></main></html>`
+				}
+				return acquisition.Response{
+					Body:    body,
+					Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "text/html"}},
+				}, nil
+			}
 			sal := fmt.Sprintf("%dk", overlapSalary.Load())
 			switch u.Query().Get("query") {
 			case "Go":
@@ -282,4 +302,142 @@ func TestMCPEndToEndParameterizedCSVVersionHistoryDB(t *testing.T) {
 	if httpResp.StatusCode != http.StatusOK || !strings.Contains(csvBody, "j-go") || !strings.Contains(csvBody, "j-shared") || !strings.Contains(csvBody, "25k") || strings.Contains(csvBody, "40k") || strings.Contains(csvBody, "j-ai") {
 		t.Fatalf("downloaded CSV from first MCP receipt failed historical/param isolation:\nstatus=%d body=\n%s", httpResp.StatusCode, csvBody)
 	}
+
+	t.Run("v3 probe trial and async view", func(t *testing.T) {
+		call := func(name string, args map[string]any, out any) {
+			t.Helper()
+			reply, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+			if err != nil || reply.IsError {
+				t.Fatalf("%s: %+v, %v", name, reply, err)
+			}
+			raw, _ := json.Marshal(reply.StructuredContent)
+			var env struct {
+				Data json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal(raw, &env); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(env.Data, out); err != nil {
+				t.Fatalf("unmarshal %s: %v (%s)", name, err, raw)
+			}
+		}
+		const sourceID = "v3_lua_jobs"
+		const target = "https://jobs.example.com/demo-lua"
+		var probe struct {
+			Ref string `json:"probe_ref"`
+		}
+		call("gorelay_probe", map[string]any{"url": target, "auth_profile": "company"}, &probe)
+		if probe.Ref == "" {
+			t.Fatal("probe_ref missing")
+		}
+		draft := map[string]any{
+			"source_id": sourceID, "executor": "lua_sandbox", "target_url": target, "probe_ref": probe.Ref,
+			"auth_profile": "company",
+			"lua_code": `local function parse(body)
+  local titles = html_find_all(body, ".title")
+  local teams = html_find_all(body, ".team")
+  local rows = {}
+  for i, title in ipairs(titles) do rows[i] = {title=title, team=teams[i]} end
+  return rows
+end
+if not checkpoint.get() then
+  checkpoint.save({page=2}, parse(SOURCE_RESPONSE.body))
+end
+local page2 = http_request({url=TARGET_URL .. "?page=2"})
+checkpoint.save(nil, parse(page2.body))
+return true, {items={}}`,
+			"output_schema": map[string]any{
+				"fields": []map[string]any{
+					{"name": "title", "type": "string", "required": true},
+					{"name": "team", "type": "string", "required": true},
+				},
+				"entity_keys": []string{"title"},
+				"min_rows":    4,
+			},
+		}
+		var dry struct {
+			DryRun bool             `json:"dry_run"`
+			Rows   []map[string]any `json:"sample_rows"`
+		}
+		call("gorelay_deploy", draft, &dry)
+		var catalog connector.ListSourcesPage
+		call("gorelay_status", map[string]any{"source_id": sourceID}, &catalog)
+		if !dry.DryRun || len(dry.Rows) != 3 || catalog.Total != 0 {
+			t.Fatalf("dry run changed the catalog or did not return the probe sample: dry=%+v catalog=%+v", dry, catalog)
+		}
+		draft["dry_run"] = false
+		draft["wait_seconds"] = 0
+		runInline := svc.InlineExec
+		svc.InlineExec = nil
+		var published connector.ExecutionResponse
+		call("gorelay_deploy", draft, &published)
+		if published.Version != 1 || published.JobID == 0 || published.RecordsSaved != 3 || luaFetches.Load() != 1 {
+			t.Fatalf("publish did not promote trial results without another fetch: %+v, upstream=%d", published, luaFetches.Load())
+		}
+		if err := runInline(ctx, published.JobID); err != nil {
+			t.Fatal(err)
+		}
+		var resumed connector.JobProgress
+		call("gorelay_status", map[string]any{"job_id": published.JobID}, &resumed)
+		if resumed.Status != taskmodel.StatusSucceeded || resumed.RecordsSaved != 4 || luaFetches.Load() != 2 {
+			t.Fatalf("publish did not resume from page 2: %+v upstream=%d", resumed, luaFetches.Load())
+		}
+		var queued connector.JobProgress
+		call("gorelay_run_source", map[string]any{"source_id": sourceID, "refresh": true, "wait_seconds": 0}, &queued)
+		svc.InlineExec = runInline
+		if queued.Status != taskmodel.StatusRunning || queued.JobID == 0 || queued.JobID == published.JobID {
+			t.Fatalf("async call did not return a job to poll: %+v", queued)
+		}
+		if err := runInline(ctx, queued.JobID); err != nil {
+			t.Fatal(err)
+		}
+		var progress connector.JobProgress
+		call("gorelay_status", map[string]any{"job_id": queued.JobID, "wait_seconds": 1}, &progress)
+		if progress.Status != taskmodel.StatusSucceeded || progress.ResultTool != "gorelay_run_source" || progress.RecordsSaved != 4 {
+			t.Fatalf("job did not advertise its completed result: %+v", progress)
+		}
+		var projected struct {
+			Records []map[string]any `json:"records"`
+		}
+		query := map[string]any{
+			"job_id": queued.JobID, "fields": []string{"title"},
+			"filter": []map[string]any{{"field": "title", "op": "contains", "value": "Go Engineer"}},
+		}
+		call("gorelay_run_source", query, &projected)
+		if len(projected.Records) != 1 || !strings.Contains(fmt.Sprint(projected.Records[0]["title"]), "...(truncated;") {
+			t.Fatalf("default view did not bound the long field: %+v", projected.Records)
+		}
+		query["max_field_chars"] = 512
+		call("gorelay_run_source", query, &projected)
+		if len(projected.Records) != 1 || projected.Records[0]["title"] != longTitle {
+			t.Fatalf("wider view did not recover the saved field: %+v", projected.Records)
+		}
+		var view struct {
+			ExportURL string           `json:"export_url"`
+			RowCount  int              `json:"row_count"`
+			Preview   []map[string]any `json:"preview"`
+			Captures  []string         `json:"capture_refs"`
+		}
+		call("gorelay_run_source", map[string]any{
+			"job_id": queued.JobID, "filter": []map[string]any{{"field": "title", "op": "icontains", "value": "Go"}},
+			"group_by": "team", "order_by": "count desc", "export_format": "csv",
+		}, &view)
+		if view.RowCount != 1 || len(view.Preview) != 1 || view.Preview[0]["count"] != float64(2) {
+			t.Fatalf("unexpected CSV preview: %+v", view)
+		}
+		var proof connector.CaptureEvidenceOutput
+		call("gorelay_evidence", map[string]any{"capture_refs": view.Captures, "auth_profile": "company", "query": "Go Engineer"}, &proof)
+		if len(proof.Hits) != 1 || proof.Hits[0].JobID != queued.JobID || proof.Hits[0].SourceID != sourceID {
+			t.Fatalf("result did not link to its authenticated job capture: %+v", proof)
+		}
+		download, err := http.Get(view.ExportURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer download.Body.Close()
+		raw, err := io.ReadAll(download.Body)
+		if err != nil || download.StatusCode != http.StatusOK || string(raw) != "team,count\n'=Infra,2\n" {
+			t.Fatalf("download did not match the requested view: status=%d body=%q err=%v", download.StatusCode, raw, err)
+		}
+	})
 }

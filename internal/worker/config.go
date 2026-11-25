@@ -26,6 +26,7 @@ type Config struct {
 	ClaimMinIdle     time.Duration
 	ClaimInterval    time.Duration
 	ExecutionTimeout time.Duration
+	DurableDispatch  bool
 }
 
 // DefaultConfig supplies balanced concurrent Redis worker timing defaults.
