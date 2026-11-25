@@ -78,7 +78,11 @@ func newReliabilityTestService(t *testing.T, fetcher func(context.Context, acqui
 		}
 		task.Status = taskmodel.StatusRunning
 		task.RunToken = "tok-test"
-		persist, err := svc.ExecuteConnectorTask(ctx, task)
+		// Mirror worker/processor.go:153-161 exactly: execCtx is canceled BEFORE
+		// CompleteCrawlTask invokes persist(tx), ensuring persist(tx) never leaks execCtx.
+		execCtx, execCancel := context.WithCancel(ctx)
+		persist, err := svc.ExecuteConnectorTask(execCtx, task)
+		execCancel()
 		if err != nil {
 			_ = db.WithContext(ctx).Model(&taskmodel.CrawlTask{}).Where("id = ?", taskID).Updates(map[string]any{
 				"status":             taskmodel.StatusFailed,
@@ -411,5 +415,163 @@ func TestNormalizeLuaProvenanceBindsSingleScriptFetch(t *testing.T) {
 	normalizeLuaProvenance(multiRows, []acquisition.Response{primaryEv, apiEv, apiEv2}, "https://jobs.example.org/list", true)
 	if _, exists := multiRows[0]["_evidence_url"]; exists {
 		t.Fatalf("must not guess _evidence_url across multiple distinct script fetches: %+v", multiRows[0])
+	}
+}
+
+func TestParameterizedReuseAndZeroBasedPaginationAfterExecCancel(t *testing.T) {
+	var seenURLs []string
+	fetcher := func(_ context.Context, req acquisition.RequestOptions) (acquisition.Response, error) {
+		seenURLs = append(seenURLs, req.URL)
+		switch {
+		case strings.Contains(req.URL, "q=go") && strings.Contains(req.URL, "page=0"):
+			return acquisition.Response{
+				Body:    `{"hits":[{"id":"go0","title":"Go Page 0"}]}`,
+				Receipt: acquisition.Receipt{URL: req.URL, RequestedURL: req.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+			}, nil
+		case strings.Contains(req.URL, "q=go") && strings.Contains(req.URL, "page=1"):
+			return acquisition.Response{
+				Body:    `{"hits":[{"id":"go1","title":"Go Page 1"}]}`,
+				Receipt: acquisition.Receipt{URL: req.URL, RequestedURL: req.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+			}, nil
+		case strings.Contains(req.URL, "q=rust") && strings.Contains(req.URL, "page=0"):
+			return acquisition.Response{
+				Body:    `{"hits":[{"id":"rs0","title":"Rust Page 0"}]}`,
+				Receipt: acquisition.Receipt{URL: req.URL, RequestedURL: req.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+			}, nil
+		case strings.Contains(req.URL, "q=rust") && strings.Contains(req.URL, "page=1"):
+			return acquisition.Response{
+				Body:    `{"hits":[{"id":"rs1","title":"Rust Page 1"}]}`,
+				Receipt: acquisition.Receipt{URL: req.URL, RequestedURL: req.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+			}, nil
+		default:
+			return acquisition.Response{
+				Body:    `{"hits":[]}`,
+				Receipt: acquisition.Receipt{URL: req.URL, RequestedURL: req.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+			}, nil
+		}
+	}
+
+	svc, _ := newReliabilityTestService(t, fetcher, nil)
+	ctx := context.Background()
+	zero := 0
+	spec := APISpec{
+		URLTemplate: "https://api.example.org/search?q={q}&page={page}",
+		Method:      http.MethodGet,
+		ItemsPath:   "/hits",
+		Pagination:  "page",
+		StartPage:   &zero,
+		MaxPages:    2,
+	}
+	specRaw, _ := json.Marshal(spec)
+	inSchema := json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`)
+	outSchema := json.RawMessage(`{"fields":[{"name":"id","type":"string","required":true},{"name":"title","type":"string","required":true}],"entity_keys":["id"],"min_rows":2}`)
+
+	// 1. Deploy 0-indexed multi-page source (pages 0 and 1).
+	res1, err := svc.DeployAndRun(ctx, DeployAndRunInput{
+		SourceID:     "zero_page_src",
+		Executor:     ExecutorHTTPAPI,
+		TargetURL:    "https://api.example.org/search?q=go&page=0",
+		SpecOrCode:   string(specRaw),
+		InputSchema:  inSchema,
+		OutputSchema: outSchema,
+		Params:       map[string]any{"q": "go"},
+		WaitMS:       2000,
+	}, "")
+	if err != nil || res1.Status != string(taskmodel.StatusSucceeded) {
+		t.Fatalf("deploy failed: res=%+v err=%v", res1, err)
+	}
+
+	// Verify url_pattern exposes the parameterized template, not concrete q=go.
+	listPage, err := svc.ListSources(ctx, ListSourcesInput{SourceID: "zero_page_src"})
+	if err != nil || len(listPage.Connectors) != 1 || !strings.Contains(listPage.Connectors[0].URLPattern, "{q}") {
+		t.Fatalf("expected parameterized url_pattern in ListSources, got %+v err=%v", listPage, err)
+	}
+
+	// 2. Parameterized api_reuse with q=rust MUST succeed even though execCtx is canceled before persist(tx)!
+	res2, err := svc.RunConnector(ctx, RunConnectorInput{
+		SourceID:     "zero_page_src",
+		Params:       map[string]any{"q": "rust"},
+		ForceRefresh: true,
+		WaitMS:       2000,
+	}, "")
+	if err != nil || res2.Status != string(taskmodel.StatusSucceeded) || res2.RecordsSaved != 2 {
+		t.Fatalf("api_reuse with new params failed after execCancel: res=%+v err=%v", res2, err)
+	}
+	// Verify page=0 was actually fetched for both go and rust.
+	sawGo0, sawRust0 := false, false
+	for _, u := range seenURLs {
+		if strings.Contains(u, "q=go") && strings.Contains(u, "page=0") {
+			sawGo0 = true
+		}
+		if strings.Contains(u, "q=rust") && strings.Contains(u, "page=0") {
+			sawRust0 = true
+		}
+	}
+	if !sawGo0 || !sawRust0 {
+		t.Fatalf("expected start_page=0 requests for go and rust, got %v", seenURLs)
+	}
+}
+
+func TestCaptureEvidenceNoStopwordFalsePositiveMultiHitAndBatchQueries(t *testing.T) {
+	svc, db := newReliabilityTestService(t, nil, nil)
+	ctx := context.Background()
+
+	ev1, err := svc.Pipeline.SaveCapture(ctx, "https://blog.example.org/rss/", "", pipeline.HTTPCaptureMode, time.Hour, acquisition.Response{
+		Body:    `<rss><channel><item><title>Introducing Search for Agents</title><link>https://blog.example.org/search-for-agents/</link></item></channel></rss>`,
+		Receipt: acquisition.Receipt{URL: "https://blog.example.org/rss/", Status: 200, Headers: map[string]string{"content-type": "application/rss+xml"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2 := `<feed><entry><title>Streaming JSON</title><summary>Methods for streaming JSON quickly. ` +
+		strings.Repeat("general documentation text without special terms. ", 15) +
+		`First note: asynctimerchan was deprecated in release overview. ` +
+		strings.Repeat("more intermediate runtime details filler prose here. ", 15) +
+		`Second note: asynctimerchan is permanently removed in runtime section.</summary></entry></feed>`
+	ev2, err := svc.Pipeline.SaveCapture(ctx, "https://docs.example.org/feed.atom", "", pipeline.HTTPCaptureMode, time.Hour, acquisition.Response{
+		Body:    body2,
+		Receipt: acquisition.Receipt{URL: "https://docs.example.org/feed.atom", Status: 200, Headers: map[string]string{"content-type": "application/atom+xml"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&pipeline.CaptureEvent{}).Where("capture_id IN ?", []string{ev1.CaptureID, ev2.CaptureID}).Update("source_id", "multi_feed_src").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Multi-word query containing stopword "for" must NOT false-match unrelated ev2.
+	hits, err := svc.CaptureEvidence(ctx, CaptureEvidenceInput{
+		CaptureRefs: []string{ev1.CaptureID, ev2.CaptureID},
+		Query:       "Introducing Search for Agents",
+		Limit:       5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits.Hits) != 1 || hits.Hits[0].CaptureID != ev1.CaptureID {
+		t.Fatalf("expected ONLY ev1 hit with zero stopword false positives from ev2, got %+v", hits.Hits)
+	}
+
+	// 2. Same capture with 2 non-overlapping occurrences returns BOTH hits when limit >= 2.
+	multiHits, err := svc.CaptureEvidence(ctx, CaptureEvidenceInput{
+		CaptureRefs: []string{ev2.CaptureID},
+		Query:       "asynctimerchan",
+		Limit:       5,
+	})
+	if err != nil || len(multiHits.Hits) != 2 {
+		t.Fatalf("expected 2 non-overlapping hits in ev2 for asynctimerchan, got %d err=%v", len(multiHits.Hits), err)
+	}
+
+	// 3. Batch Queries verifies multiple phrases in one call with MatchedQuery labels.
+	batchHits, err := svc.CaptureEvidence(ctx, CaptureEvidenceInput{
+		CaptureRefs: []string{ev1.CaptureID, ev2.CaptureID},
+		Queries:     []string{"Introducing Search for Agents", "permanently removed in runtime"},
+		Limit:       5,
+	})
+	if err != nil || len(batchHits.Hits) != 2 {
+		t.Fatalf("expected 2 batch evidence hits, got %+v err=%v", batchHits.Hits, err)
+	}
+	if batchHits.Hits[0].MatchedQuery != "Introducing Search for Agents" || batchHits.Hits[1].MatchedQuery != "permanently removed in runtime" {
+		t.Fatalf("unexpected MatchedQuery labels: %+v", batchHits.Hits)
 	}
 }

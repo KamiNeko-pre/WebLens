@@ -637,8 +637,14 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 		return trial.preview(in.SourceID, in.Executor, parsedOut), nil
 	}
 
+	urlPattern := targetURL
+	if in.Executor == ExecutorHTTPAPI && strings.TrimSpace(spec.URLTemplate) != "" {
+		if scopedTpl, scopeErr := s.SafeClient.ScopedTarget(strings.TrimSpace(spec.URLTemplate), in.AuthProfile); scopeErr == nil {
+			urlPattern = scopedTpl
+		}
+	}
 	var domain string
-	if u, uErr := url.Parse(targetURL); uErr == nil {
+	if u, uErr := url.Parse(urlPattern); uErr == nil {
 		domain = strings.ToLower(u.Hostname())
 	}
 
@@ -684,7 +690,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 				Kind:           in.Kind,
 				Executor:       in.Executor,
 				Domain:         domain,
-				URLPattern:     targetURL,
+				URLPattern:     urlPattern,
 				Description:    in.Description,
 				ActiveVersion:  publishedVersion,
 				Status:         StatusActive,
@@ -713,7 +719,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 				"kind":                 in.Kind,
 				"executor":             in.Executor,
 				"domain":               domain,
-				"url_pattern":          targetURL,
+				"url_pattern":          urlPattern,
 				"description":          chooseNonEmpty(in.Description, existing.Description),
 				"active_version":       publishedVersion,
 				"status":               StatusActive,
@@ -736,7 +742,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 			Executor:         in.Executor,
 			ArtifactHash:     contract.HashJSON([]any{in.Executor, in.SpecOrCode, normInJSON, normOutJSON}),
 			SpecOrCode:       in.SpecOrCode,
-			TargetURL:        targetURL,
+			TargetURL:        urlPattern,
 			PrimaryResponse:  in.UseTrial && in.Executor == ExecutorLuaSandbox,
 			UseCaptureEvents: in.UseTrial,
 			InputSchema:      normInJSON,
@@ -756,11 +762,11 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 				cpJSON = string(rawCP)
 			}
 		}
-		dedupKey := executionKeys(in.SourceID, publishedVersion, targetURL, in.AuthProfile, params)[0]
+		dedupKey := executionKeys(in.SourceID, publishedVersion, urlPattern, in.AuthProfile, params)[0]
 		taskRow := taskmodel.CrawlTask{
 			RequestKey:       "conn:" + contract.RandomToken(),
 			TraceID:          contract.TraceIDFromContext(ctx),
-			URL:              targetURL,
+			URL:              urlPattern,
 			SourceID:         in.SourceID,
 			ConnectorVersion: publishedVersion,
 			Executor:         in.Executor,
@@ -999,7 +1005,7 @@ func (s *Service) RunConnector(ctx context.Context, in RunConnectorInput, baseUR
 				Code:   drift.Code,
 				Reason: drift.Reason,
 			},
-		}, fmt.Errorf("connector %q is degraded (%s); update spec_or_code with deploy_and_run or rollback", conn.SourceID, conn.LastDriftReason)
+		}, fmt.Errorf("connector %q is degraded (%s); update api_spec or lua_code with gorelay_deploy, or pass rollback_to", conn.SourceID, conn.LastDriftReason)
 	}
 
 	hitType := HitLuaReuse
@@ -1438,7 +1444,7 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 			}
 			return nil, err
 		}
-		if batchCount == 0 {
+		if batchCount == 0 && (len(finalRows) > 0 || t.RecordsSaved == 0) {
 			if cerr := s.commitBatchCAS(ctx, t, ver, outSchema, "", finalRows, finalEvidence, !allowLegalEmpty, allowLegalEmpty, !isTargetOverride, false, &totalSaved); cerr != nil {
 				return nil, cerr
 			}
@@ -1468,7 +1474,7 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 			}
 			return nil, err
 		}
-		if batchCount == 0 {
+		if batchCount == 0 && (len(finalRows) > 0 || t.RecordsSaved == 0) {
 			if cerr := s.commitBatchCAS(ctx, t, ver, outSchema, "", finalRows, finalEvidence, !allowLegalEmpty, allowLegalEmpty, !isTargetOverride, false, &totalSaved); cerr != nil {
 				return nil, cerr
 			}
@@ -1494,7 +1500,11 @@ func (s *Service) ExecuteConnectorTask(ctx context.Context, t taskmodel.CrawlTas
 	latencyMS := time.Since(started).Milliseconds()
 	_ = finalRows
 	return func(tx *gorm.DB) error {
-		if err := s.Pipeline.PromoteJobToCurrentTx(ctx, tx, t.SourceID, t.ID); err != nil {
+		txCtx := tx.Statement.Context
+		if txCtx == nil {
+			txCtx = context.Background()
+		}
+		if err := s.Pipeline.PromoteJobToCurrentTx(txCtx, tx, t.SourceID, t.ID); err != nil {
 			return err
 		}
 		now := time.Now().UTC()

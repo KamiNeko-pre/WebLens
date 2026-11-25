@@ -160,7 +160,7 @@ func (q *RecordQuery) Validate() error {
 			op = "eq"
 		}
 		switch op {
-		case "eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "prefix", "suffix":
+		case "eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "prefix", "suffix", "exists", "is_null":
 			c.Op = op
 		case "regex":
 			c.Op = op
@@ -919,9 +919,31 @@ func decodePayloadMap(raw string) map[string]any {
 	return obj
 }
 
+func isFieldEmptyValue(val any, exists bool) bool {
+	if !exists || val == nil {
+		return true
+	}
+	if s, ok := val.(string); ok {
+		return strings.TrimSpace(s) == ""
+	}
+	return false
+}
+
 func matchAllConditions(obj map[string]any, conds []FilterCondition, compiled map[int]*regexp.Regexp) bool {
 	for i, c := range conds {
 		val, exists := obj[c.Field]
+		if c.Op == "exists" {
+			if isFieldEmptyValue(val, exists) {
+				return false
+			}
+			continue
+		}
+		if c.Op == "is_null" {
+			if !isFieldEmptyValue(val, exists) {
+				return false
+			}
+			continue
+		}
 		if !exists {
 			if c.Op == "ne" {
 				continue

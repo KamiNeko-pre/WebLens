@@ -80,9 +80,17 @@ func RenderCaptureBody(body string, event CaptureEvent) (string, string) {
 	}
 	if len(lines) == 0 {
 		if candidates := probe.ExtractEmbeddedJSON(body, event.FinalURL); len(candidates) > 0 {
-			data, err := json.Marshal(candidates)
-			if err == nil {
-				return string(data), "json"
+			var withRows []probe.CandidateAPI
+			for _, cand := range candidates {
+				if cand.ItemCount > 0 {
+					withRows = append(withRows, cand)
+				}
+			}
+			if len(withRows) > 0 {
+				data, err := json.Marshal(withRows)
+				if err == nil {
+					return string(data), "json"
+				}
 			}
 		}
 	}

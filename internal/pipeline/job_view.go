@@ -75,9 +75,15 @@ func (s *Store) ProjectJobView(ctx context.Context, sourceID string, jobID uint6
 			grouped = append(grouped, decodedRecord{obj: map[string]any{query.GroupBy: group, "count": count}})
 		}
 		sort.Slice(grouped, func(i, j int) bool {
+			ci, cj := grouped[i].obj["count"].(int), grouped[j].obj["count"].(int)
+			if ci != cj {
+				return ci > cj
+			}
 			return grouped[i].obj[query.GroupBy].(string) < grouped[j].obj[query.GroupBy].(string)
 		})
-		sortRecordQuery(grouped, &query)
+		if strings.TrimSpace(query.OrderBy) != "" {
+			sortRecordQuery(grouped, &query)
+		}
 		totalMatched := len(grouped)
 		if query.Limit > 0 {
 			grouped = grouped[:min(len(grouped), query.Limit)]
@@ -151,6 +157,14 @@ func (s *Store) ProjectJobView(ctx context.Context, sourceID string, jobID uint6
 	for i, record := range matched {
 		row := make(map[string]any, len(outColumns))
 		for _, col := range columns {
+			if col == "source_url" {
+				if v, ok := record.obj["source_url"]; ok && strings.TrimSpace(stringifyValue(v)) != "" {
+					row[col] = v
+				} else {
+					row[col] = record.row.SourceURL
+				}
+				continue
+			}
 			row[col] = record.obj[col]
 		}
 		ref := record.row.SnapshotRef

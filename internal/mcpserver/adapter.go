@@ -369,9 +369,22 @@ func governanceFailure(ge *fetchgov.GovernanceError, hasBrowser bool, useBrowser
 
 func (b ConnectorBackend) FetchPage(ctx context.Context, in connector.FetchPageInput) (connector.FetchPageOutput, error) {
 	out, err := b.Service.FetchPage(ctx, in)
+	if err == nil {
+		return out, nil
+	}
 	var governed *fetchgov.GovernanceError
 	if errors.As(err, &governed) {
 		return out, governanceFailure(governed, b.Service.SafeClient.HasIsolatedBrowser(), in.UseBrowser, in.AuthProfile)
+	}
+	if in.UseBrowser == "always" {
+		return out, &ToolFailure{
+			Code:    "FETCH_FAILED",
+			Message: err.Error(),
+			RecoverySteps: []string{
+				"Browser rendering already failed for this URL; check an official API, RSS/Atom feed, or alternate documentation URL on the same site.",
+				"If the page requires authentication, configure an authorized auth_profile and retry with use_browser=\"never\".",
+			},
+		}
 	}
 	return out, err
 }

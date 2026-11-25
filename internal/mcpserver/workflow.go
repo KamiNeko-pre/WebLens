@@ -68,6 +68,10 @@ func (b ConnectorBackend) Probe(ctx context.Context, in ProbeInput) (ProbeOutput
 		if out.JSONSummary.SampleRow != nil {
 			result.SampleRows = []map[string]any{out.JSONSummary.SampleRow}
 		}
+		metaOnly := *out.JSONSummary
+		metaOnly.Fields = nil
+		metaOnly.SampleRow = nil
+		result.JSONSummary = &metaOnly
 	}
 	var remaining []probe.CandidateAPI
 	for _, api := range out.CandidateAPIs {
@@ -75,6 +79,8 @@ func (b ConnectorBackend) Probe(ctx context.Context, in ProbeInput) (ProbeOutput
 			result.EmbeddedJSON = append(result.EmbeddedJSON, api)
 		} else if api.Source == "xhr_network" {
 			result.XHRCandidates = append(result.XHRCandidates, api)
+		} else if api.Source == "direct_endpoint" && out.JSONSummary != nil {
+			continue
 		} else {
 			remaining = append(remaining, api)
 		}
@@ -93,7 +99,7 @@ type DeployInput struct {
 	ProbeRef     string             `json:"probe_ref,omitempty"`
 	APISpec      *APISpecInput      `json:"api_spec,omitempty"`
 	LuaCode      string             `json:"lua_code,omitempty"`
-	InputSchema  map[string]any     `json:"input_schema,omitempty"`
+	InputSchema  map[string]any     `json:"input_schema,omitempty" jsonschema:"Optional JSON Schema object declaring runtime params (e.g. {\"type\":\"object\",\"properties\":{\"owner\":{\"type\":\"string\"}},\"required\":[\"owner\"]})."`
 	OutputSchema *OutputSchemaInput `json:"output_schema,omitempty" jsonschema:"Output schema defining extracted fields and entity_keys. Required unless rollback_to is set."`
 	Params       map[string]any     `json:"params,omitempty"`
 	AuthProfile  string             `json:"auth_profile,omitempty"`
@@ -176,34 +182,36 @@ func (b ConnectorBackend) Status(ctx context.Context, in StatusInput) (StatusOut
 }
 
 type RunSourceInput struct {
-	SourceID      string                 `json:"source_id,omitempty"`
-	JobID         uint64                 `json:"job_id,omitempty"`
-	Params        map[string]any         `json:"params,omitempty"`
-	Filter        []FilterConditionInput `json:"filter,omitempty"`
-	Fields        []string               `json:"fields,omitempty"`
-	GroupBy       string                 `json:"group_by,omitempty"`
-	OrderBy       string                 `json:"order_by,omitempty"`
-	Limit         int                    `json:"limit,omitempty"`
-	MaxFieldChars int                    `json:"max_field_chars,omitempty" jsonschema:"Maximum characters per returned string. Defaults to 240; maximum 2048. Set this when a needed value is truncated."`
-	Cursor            string                 `json:"cursor,omitempty"`
+	SourceID          string                 `json:"source_id,omitempty" jsonschema:"Connector source_id to run or read from cache (mutually exclusive with job_id)."`
+	JobID             uint64                 `json:"job_id,omitempty" jsonschema:"Existing succeeded job_id to filter, group, or export (mutually exclusive with source_id)."`
+	Params            map[string]any         `json:"params,omitempty" jsonschema:"Runtime parameters when calling with source_id."`
+	Filter            []FilterConditionInput `json:"filter,omitempty" jsonschema:"AND filters; supports eq, ne, gt, gte, lt, lte, contains, icontains, regex, exists, is_null."`
+	Fields            []string               `json:"fields,omitempty" jsonschema:"Subset of output_schema fields (plus optional source_url) to project."`
+	GroupBy           string                 `json:"group_by,omitempty" jsonschema:"Group-count field (defaults to descending count when order_by is omitted)."`
+	GroupPrefix       int                    `json:"group_prefix,omitempty" jsonschema:"Optional character prefix length for group_by keys (e.g. 10 buckets ISO timestamps into YYYY-MM-DD)."`
+	OrderBy           string                 `json:"order_by,omitempty" jsonschema:"Sort field; prefix '-' or append ' desc' for descending (e.g. '-published_at' or '-count' for group_by)."`
+	Limit             int                    `json:"limit,omitempty" jsonschema:"Max rows or groups to return."`
+	MaxFieldChars     int                    `json:"max_field_chars,omitempty" jsonschema:"Maximum characters per returned string. Defaults to 240; maximum 2048. Set this when a needed value is truncated."`
+	Cursor            string                 `json:"cursor,omitempty" jsonschema:"Pagination cursor from next_cursor (valid only with the same job_id and view parameters)."`
 	ExportFormat      string                 `json:"export_format,omitempty"`
 	IncludeProvenance bool                   `json:"include_provenance,omitempty" jsonschema:"When true on non-grouped views, includes _capture_ref and _source_url columns in CSV, JSON, and Markdown outputs."`
 	WaitSeconds       *int                   `json:"wait_seconds,omitempty" jsonschema:"Defaults to 8; maximum 60."`
-	Refresh           bool                   `json:"refresh,omitempty"`
+	Refresh           bool                   `json:"refresh,omitempty" jsonschema:"Bypass freshness cache and trigger a fresh fetch (only with source_id)."`
 }
 
 type RunSourceOutput struct {
 	connector.JobProgress
-	HitType     string           `json:"hit_type,omitempty"`
-	Columns     []string         `json:"columns,omitempty"`
-	RowCount    int              `json:"row_count"`
-	Records     []map[string]any `json:"records,omitempty"`
-	Groups      []map[string]any `json:"groups,omitempty"`
-	Preview     []map[string]any `json:"preview,omitempty"`
-	Markdown    string           `json:"markdown,omitempty"`
-	ExportURL   string           `json:"export_url,omitempty" jsonschema:"Time-limited signed CSV download link for direct browser download (do not pass to gorelay_fetch)."`
-	NextCursor  string           `json:"next_cursor,omitempty"`
-	CaptureRefs []string         `json:"capture_refs,omitempty"`
+	HitType      string           `json:"hit_type,omitempty"`
+	Columns      []string         `json:"columns,omitempty"`
+	RowCount     int              `json:"row_count"`
+	TotalMatched int              `json:"total_matched,omitempty"`
+	Records      []map[string]any `json:"records,omitempty"`
+	Groups       []map[string]any `json:"groups,omitempty"`
+	Preview      []map[string]any `json:"preview,omitempty"`
+	Markdown     string           `json:"markdown,omitempty"`
+	ExportURL    string           `json:"export_url,omitempty" jsonschema:"Time-limited signed CSV download link for direct browser download (do not pass to gorelay_fetch)."`
+	NextCursor   string           `json:"next_cursor,omitempty"`
+	CaptureRefs  []string         `json:"capture_refs,omitempty"`
 }
 
 func (b ConnectorBackend) RunSource(ctx context.Context, in RunSourceInput) (RunSourceOutput, error) {
@@ -225,8 +233,8 @@ func (b ConnectorBackend) RunSource(ctx context.Context, in RunSourceInput) (Run
 		return RunSourceOutput{}, invalidArgs("cursor is only supported for an existing job's JSON or Markdown view")
 	}
 	query := pipeline.RecordQuery{
-		Fields: in.Fields, GroupBy: in.GroupBy, OrderBy: in.OrderBy, Limit: in.Limit,
-		MaxFieldChars: in.MaxFieldChars, IncludeProvenance: in.IncludeProvenance,
+		Fields: in.Fields, GroupBy: in.GroupBy, GroupPrefix: in.GroupPrefix, OrderBy: in.OrderBy,
+		Limit: in.Limit, MaxFieldChars: in.MaxFieldChars, IncludeProvenance: in.IncludeProvenance,
 	}
 	for _, f := range in.Filter {
 		query.Where = append(query.Where, pipeline.FilterCondition(f))
@@ -270,6 +278,7 @@ func (b ConnectorBackend) RunSource(ctx context.Context, in RunSourceInput) (Run
 		return out, err
 	}
 	out.Columns, out.CaptureRefs = view.Columns, view.CaptureRefs
+	out.TotalMatched = view.Matched
 	out.RowCount = len(view.Rows)
 	if in.ExportFormat == "csv" {
 		encodedView := base64.RawURLEncoding.EncodeToString(rawQuery)
@@ -301,6 +310,7 @@ func (b ConnectorBackend) RunSource(ctx context.Context, in RunSourceInput) (Run
 			break
 		}
 	}
+	out.RowCount = len(rows)
 	if in.ExportFormat == "markdown" {
 		out.Markdown = view.Markdown(rows)
 	} else if strings.TrimSpace(query.GroupBy) != "" {

@@ -76,9 +76,9 @@ func (s *Service) SourceViewQuery(ctx context.Context, sourceID string, version 
 	if err := json.Unmarshal([]byte(ver.OutputSchema), &schema); err != nil {
 		return query, nil, err
 	}
-	if len(query.Where) > 32 || len(query.Fields) > len(schema.Fields) ||
-		len(query.ExcludeFields) > 0 || query.GroupPrefix != 0 || query.ExtractURLs != nil {
-		return query, nil, fmt.Errorf("invalid projection or filter count")
+	if len(query.Where) > 32 || len(query.Fields) > len(schema.Fields)+1 ||
+		len(query.ExcludeFields) > 0 || query.GroupPrefix < 0 || query.GroupPrefix > 64 || query.ExtractURLs != nil {
+		return query, nil, fmt.Errorf("invalid projection, group_prefix (0-64), or filter count")
 	}
 	if query.MaxFieldChars > pipeline.DefaultMaxFieldChars {
 		return query, nil, fmt.Errorf("max_field_chars must not exceed %d", pipeline.DefaultMaxFieldChars)
@@ -90,24 +90,25 @@ func (s *Service) SourceViewQuery(ctx context.Context, sourceID string, version 
 	for _, field := range schema.Fields {
 		allowed = append(allowed, field.Name)
 	}
+	projectable := append(append([]string(nil), allowed...), "source_url")
 	for _, filter := range query.Where {
-		if !slices.Contains(allowed, filter.Field) || filter.Op == "prefix" || filter.Op == "suffix" {
+		if !slices.Contains(projectable, filter.Field) || filter.Op == "prefix" || filter.Op == "suffix" {
 			return query, nil, fmt.Errorf("unsupported filter %s on field %q", filter.Op, filter.Field)
 		}
 	}
 	query.GroupBy = strings.TrimSpace(query.GroupBy)
-	if query.GroupBy != "" && (!slices.Contains(allowed, query.GroupBy) || query.GroupBy == "count") {
+	if query.GroupBy != "" && (!slices.Contains(projectable, query.GroupBy) || query.GroupBy == "count") {
 		return query, nil, fmt.Errorf("invalid group_by field %q", query.GroupBy)
 	}
 	for _, field := range query.Fields {
-		if !slices.Contains(allowed, field) {
+		if !slices.Contains(projectable, field) {
 			return query, nil, fmt.Errorf("unknown projected field %q", field)
 		}
 	}
 	sortParts := strings.Fields(query.OrderBy)
 	if len(sortParts) != 0 {
 		field := strings.TrimPrefix(sortParts[0], "-")
-		validField := slices.Contains(allowed, field)
+		validField := slices.Contains(projectable, field)
 		if query.GroupBy != "" {
 			validField = field == "count" || field == query.GroupBy
 		}

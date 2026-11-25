@@ -163,3 +163,76 @@ func TestIngestBatchDropsInvalidRequiredRowsWithinTolerance(t *testing.T) {
 		t.Fatalf("broken required-field row must not be persisted in source_records")
 	}
 }
+
+func TestProjectJobViewSourceURLGroupPrefixDefaultDescAndExistsOps(t *testing.T) {
+	db := testdb.Open(t)
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(db, t.TempDir())
+	ctx := context.Background()
+	now := time.Now().UTC()
+	isCur := true
+
+	samples := []struct {
+		key  string
+		json string
+		url  string
+	}{
+		{"a", `{"title":"Item A","published_at":"2026-11-24T01:00:00Z","hf_id":"org/a"}`, "https://api.example.org/a"},
+		{"b", `{"title":"Item B","published_at":"2026-11-25T02:00:00Z","hf_id":"org/b"}`, "https://api.example.org/b"},
+		{"c", `{"title":"Item C","published_at":"2026-11-25T18:00:00Z","hf_id":""}`, "https://api.example.org/c"},
+	}
+	for i, s := range samples {
+		rec := SourceRecord{
+			SourceID: "ux_query_src", EntityKey: s.key, IsCurrent: &isCur, JobID: 888,
+			ContentHash: "h" + s.key, PayloadJSON: s.json, SnapshotRef: "cap_ux1", SourceURL: s.url, FetchedAt: now,
+		}
+		if err := db.Create(&rec).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&JobRecordHit{JobID: 888, RecordID: rec.ID, Seq: i + 1, SnapshotRef: "cap_ux1"}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Projecting source_url works seamlessly from SourceRecord.SourceURL fallback.
+	v, err := store.ProjectJobView(ctx, "ux_query_src", 888, RecordQuery{
+		Where: []FilterCondition{{Field: "hf_id", Op: "exists"}},
+	}, []string{"title", "source_url"})
+	if err != nil || len(v.Rows) != 2 || v.Rows[0]["source_url"] != "https://api.example.org/a" {
+		t.Fatalf("expected exists filter + source_url projection, got %+v err=%v", v.Rows, err)
+	}
+
+	// 2. is_null matches empty string / missing field.
+	vNull, err := store.ProjectJobView(ctx, "ux_query_src", 888, RecordQuery{
+		Where: []FilterCondition{{Field: "hf_id", Op: "is_null"}},
+	}, []string{"title"})
+	if err != nil || len(vNull.Rows) != 1 || vNull.Rows[0]["title"] != "Item C" {
+		t.Fatalf("expected is_null to match Item C, got %+v err=%v", vNull.Rows, err)
+	}
+
+	// 3. group_by + group_prefix=10 buckets by YYYY-MM-DD and sorts count DESC by default.
+	g, err := store.ProjectJobView(ctx, "ux_query_src", 888, RecordQuery{
+		GroupBy:     "published_at",
+		GroupPrefix: 10,
+	}, []string{"title", "published_at"})
+	if err != nil || len(g.Rows) != 2 {
+		t.Fatalf("expected 2 date buckets, got %+v err=%v", g.Rows, err)
+	}
+	if g.Rows[0]["published_at"] != "2026-11-25" || g.Rows[0]["count"] != 2 {
+		t.Fatalf("expected highest count bucket 2026-11-25 (2) first by default, got %+v", g.Rows)
+	}
+}
+
+func TestRenderCaptureBodyIgnoresZeroRowObfuscatedEmbeddedJSON(t *testing.T) {
+	html := `<html><head><script type="application/json" id="wiz-boot">{"AfY8Hf":"xyz","CmfRSc":123}</script></head><body><app-root></app-root><script type="module" src="/main.js"></script></body></html>`
+	content, format := RenderCaptureBody(html, CaptureEvent{
+		URL:         "https://spa.example.org/pricing",
+		FinalURL:    "https://spa.example.org/pricing",
+		ContentType: "text/html; charset=utf-8",
+	})
+	if format == "json" || strings.Contains(content, "AfY8Hf") {
+		t.Fatalf("must not treat 0-row obfuscated boot JSON as rendered page body: format=%q content=%q", format, content)
+	}
+}

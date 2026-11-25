@@ -499,17 +499,19 @@ func (s *Service) acquireHTTPCapture(ctx context.Context, target, profile string
 }
 
 type CaptureEvidenceInput struct {
-	CaptureRefs    []string `json:"capture_refs,omitempty" jsonschema:"Exact capture references from gorelay_fetch."`
+	CaptureRefs    []string `json:"capture_refs,omitempty" jsonschema:"Exact capture references from gorelay_fetch or gorelay_run_source."`
 	ContentSHA256s []string `json:"content_sha256s,omitempty" jsonschema:"Content hashes to look up across captures."`
-	Query          string   `json:"query,omitempty" jsonschema:"Literal substring in the archived body."`
-	Regex          bool     `json:"regex,omitempty" jsonschema:"Use Go RE2 syntax for query."`
+	Query          string   `json:"query,omitempty" jsonschema:"Literal substring (or RE2 regex when regex=true) in the archived body."`
+	Queries        []string `json:"queries,omitempty" jsonschema:"Optional batch of up to 8 literal/regex queries to verify in a single call (mutually exclusive with query)."`
+	Regex          bool     `json:"regex,omitempty" jsonschema:"Use Go RE2 syntax for query/queries."`
 	SourceIDs      []string `json:"source_ids,omitempty" jsonschema:"Restrict to these sources."`
 	AuthProfile    string   `json:"auth_profile,omitempty" jsonschema:"The profile used for capture; omit for anonymous evidence."`
-	Limit          int      `json:"limit,omitempty" jsonschema:"Max hits (default 5, max 20)."`
+	Limit          int      `json:"limit,omitempty" jsonschema:"Max hits (default 5, or len(queries) when batched; max 20)."`
 }
 
 type CaptureEvidenceHit struct {
 	pipeline.CaptureEvent
+	MatchedQuery   string `json:"matched_query,omitempty"`
 	Snippet        string `json:"snippet"`
 	ByteOffset     int    `json:"byte_offset"`
 	OffsetEncoding string `json:"byte_offset_encoding,omitempty"`
@@ -517,6 +519,66 @@ type CaptureEvidenceHit struct {
 
 type CaptureEvidenceOutput struct {
 	Hits []CaptureEvidenceHit `json:"hits"`
+}
+
+var evidenceStopwords = map[string]bool{
+	"a": true, "an": true, "the": true, "and": true, "or": true,
+	"for": true, "of": true, "in": true, "on": true, "at": true,
+	"to": true, "by": true, "is": true, "it": true, "as": true,
+	"be": true, "with": true, "from": true, "that": true, "this": true,
+	"are": true, "was": true, "were": true, "has": true, "have": true,
+	"had": true, "not": true, "but": true,
+}
+
+func evidenceMeaningfulTerms(terms []string) []string {
+	var out []string
+	for _, t := range terms {
+		if !evidenceStopwords[t] {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return terms
+	}
+	return out
+}
+
+type compiledEvidenceQuery struct {
+	raw           string
+	match         *regexp.Regexp
+	multiTerms    []string
+	preferRawHTML bool
+}
+
+func compileEvidenceQuery(raw string, isRegex bool) (compiledEvidenceQuery, error) {
+	trimmed := strings.TrimSpace(raw)
+	if len(raw) > 1024 {
+		return compiledEvidenceQuery{}, fmt.Errorf("each query must fit 1024 bytes")
+	}
+	pattern := raw
+	if !isRegex {
+		if trimmed != "" {
+			pattern = "(?i)" + regexp.QuoteMeta(trimmed)
+		} else {
+			pattern = ""
+		}
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return compiledEvidenceQuery{}, fmt.Errorf("invalid query %q: %w", trimmed, err)
+	}
+	var multiTerms []string
+	if !isRegex && trimmed != "" {
+		if terms := extractFocusTerms(trimmed); len(terms) > 1 {
+			multiTerms = evidenceMeaningfulTerms(terms)
+		}
+	}
+	return compiledEvidenceQuery{
+		raw:           trimmed,
+		match:         re,
+		multiTerms:    multiTerms,
+		preferRawHTML: isRegex || strings.ContainsAny(trimmed, "<>"),
+	}, nil
 }
 
 func (s *Service) CaptureEvidence(ctx context.Context, in CaptureEvidenceInput) (CaptureEvidenceOutput, error) {
@@ -527,36 +589,46 @@ func (s *Service) CaptureEvidence(ctx context.Context, in CaptureEvidenceInput) 
 	if len(in.CaptureRefs) > 0 && len(in.ContentSHA256s) > 0 {
 		return CaptureEvidenceOutput{}, fmt.Errorf("provide only one of capture_refs or content_sha256s")
 	}
-	if len(in.CaptureRefs)+len(in.ContentSHA256s) == 0 && strings.TrimSpace(in.Query) == "" {
-		return CaptureEvidenceOutput{}, fmt.Errorf("provide capture_refs, content_sha256s, or a query")
+	if strings.TrimSpace(in.Query) != "" && len(in.Queries) > 0 {
+		return CaptureEvidenceOutput{}, fmt.Errorf("provide either query or queries, not both")
+	}
+	if len(in.Queries) > 8 {
+		return CaptureEvidenceOutput{}, fmt.Errorf("queries supports at most 8 queries per call")
+	}
+	var rawQueries []string
+	batched := len(in.Queries) > 0
+	if batched {
+		for _, q := range in.Queries {
+			if strings.TrimSpace(q) != "" {
+				rawQueries = append(rawQueries, q)
+			}
+		}
+		if len(rawQueries) == 0 {
+			return CaptureEvidenceOutput{}, fmt.Errorf("queries must contain at least one non-empty query")
+		}
+	} else {
+		rawQueries = []string{in.Query}
+	}
+	if len(in.CaptureRefs)+len(in.ContentSHA256s) == 0 && strings.TrimSpace(rawQueries[0]) == "" {
+		return CaptureEvidenceOutput{}, fmt.Errorf("provide capture_refs, content_sha256s, query, or queries")
 	}
 	if len(in.CaptureRefs)+len(in.ContentSHA256s) > 20 || len(in.Query) > 1024 || in.Limit < 0 || in.Limit > 20 {
 		return CaptureEvidenceOutput{}, fmt.Errorf("limit inputs to 20 references, 1024 query bytes and 20 hits")
 	}
 	if in.Limit == 0 {
-		in.Limit = 5
+		in.Limit = max(5, len(rawQueries))
 	}
-	rawQuery := strings.TrimSpace(in.Query)
-	query := in.Query
-	if !in.Regex {
-		if rawQuery != "" {
-			query = "(?i)" + regexp.QuoteMeta(rawQuery)
-		} else {
-			query = ""
+	compiledQueries := make([]compiledEvidenceQuery, 0, len(rawQueries))
+	for _, rq := range rawQueries {
+		cq, err := compileEvidenceQuery(rq, in.Regex)
+		if err != nil {
+			return CaptureEvidenceOutput{}, err
 		}
+		compiledQueries = append(compiledQueries, cq)
 	}
-	match, err := regexp.Compile(query)
-	if err != nil {
-		return CaptureEvidenceOutput{}, fmt.Errorf("invalid query: %w", err)
-	}
-	var multiTerms []string
-	if !in.Regex && rawQuery != "" {
-		if terms := extractFocusTerms(rawQuery); len(terms) > 1 {
-			multiTerms = terms
-		}
-	}
-	preferRawHTML := in.Regex || strings.ContainsAny(rawQuery, "<>")
+
 	var events []pipeline.CaptureEvent
+	var err error
 	if len(in.CaptureRefs) > 0 {
 		for _, ref := range in.CaptureRefs {
 			event, err := s.Pipeline.Capture(ctx, profile, ref)
@@ -576,20 +648,37 @@ func (s *Service) CaptureEvidence(ctx context.Context, in CaptureEvidenceInput) 
 			return CaptureEvidenceOutput{}, err
 		}
 	} else {
-		literal := rawQuery
-		if in.Regex {
-			literal, _ = match.LiteralPrefix()
-		}
-		scanLimit := 4 * in.Limit
-		if in.Regex && literal == "" {
-			scanLimit = max(64, 16*in.Limit)
-		}
-		events, err = s.Pipeline.SearchCaptures(ctx, profile, literal, in.SourceIDs, scanLimit)
-		if err != nil {
-			return CaptureEvidenceOutput{}, err
+		seenID := make(map[string]bool)
+		for _, cq := range compiledQueries {
+			literal := cq.raw
+			if in.Regex {
+				literal, _ = cq.match.LiteralPrefix()
+			}
+			scanLimit := 4 * in.Limit
+			if in.Regex && literal == "" {
+				scanLimit = max(64, 16*in.Limit)
+			}
+			found, serr := s.Pipeline.SearchCaptures(ctx, profile, literal, in.SourceIDs, scanLimit)
+			if serr != nil {
+				return CaptureEvidenceOutput{}, serr
+			}
+			for _, ev := range found {
+				if !seenID[ev.CaptureID] {
+					seenID[ev.CaptureID] = true
+					events = append(events, ev)
+				}
+			}
 		}
 	}
-	out := CaptureEvidenceOutput{Hits: make([]CaptureEvidenceHit, 0, len(events))}
+
+	out := CaptureEvidenceOutput{Hits: make([]CaptureEvidenceHit, 0, min(in.Limit, len(events)*len(compiledQueries)))}
+	type loadedCapture struct {
+		event   pipeline.CaptureEvent
+		rawBody string
+		rawText string
+		isHTML  bool
+	}
+	loaded := make([]loadedCapture, 0, len(events))
 	for _, event := range events {
 		if _, err := s.SafeClient.ScopedTarget(event.URL, profile); err != nil {
 			if len(in.CaptureRefs) != 0 {
@@ -601,22 +690,54 @@ func (s *Service) CaptureEvidence(ctx context.Context, in CaptureEvidenceInput) 
 		if err != nil {
 			return CaptureEvidenceOutput{}, err
 		}
-		isHTML := strings.Contains(strings.ToLower(event.ContentType), "html")
-		rawText := pipeline.CaptureText(rawBody, event)
-		searchText, pos, offsetEncoding := locateEvidenceMatch(rawText, rawBody, event, isHTML, preferRawHTML, match, multiTerms)
-		if pos == nil {
-			continue
+		loaded = append(loaded, loadedCapture{
+			event:   event,
+			rawBody: rawBody,
+			rawText: pipeline.CaptureText(rawBody, event),
+			isHTML:  strings.Contains(strings.ToLower(event.ContentType), "html"),
+		})
+	}
+
+	perQueryCap := in.Limit
+	if batched {
+		perQueryCap = max(1, (in.Limit+len(compiledQueries)-1)/len(compiledQueries))
+	}
+	for _, cq := range compiledQueries {
+		queryHits := 0
+		for _, capItem := range loaded {
+			remaining := min(in.Limit-len(out.Hits), perQueryCap-queryHits)
+			if remaining <= 0 {
+				break
+			}
+			searchText, positions, offsetEncoding := locateEvidenceMatches(capItem.rawText, capItem.rawBody, capItem.event, capItem.isHTML, cq.preferRawHTML, cq.match, cq.multiTerms, remaining)
+			for _, pos := range positions {
+				start := max(0, pos[0]-160)
+				end := min(len(searchText), max(pos[0]+320, min(pos[1]+160, pos[0]+1024)))
+				for start > 0 && !utf8.RuneStart(searchText[start]) {
+					start--
+				}
+				for end < len(searchText) && !utf8.RuneStart(searchText[end]) {
+					end++
+				}
+				hit := CaptureEvidenceHit{
+					CaptureEvent:   capItem.event,
+					Snippet:        searchText[start:end],
+					ByteOffset:     start,
+					OffsetEncoding: offsetEncoding,
+				}
+				if batched {
+					hit.MatchedQuery = cq.raw
+				}
+				out.Hits = append(out.Hits, hit)
+				queryHits++
+				if len(out.Hits) == in.Limit || queryHits >= perQueryCap {
+					break
+				}
+			}
+			if len(out.Hits) == in.Limit || queryHits >= perQueryCap {
+				break
+			}
 		}
-		start := max(0, pos[0]-160)
-		end := min(len(searchText), max(pos[0]+320, min(pos[1]+160, pos[0]+1024)))
-		for start > 0 && !utf8.RuneStart(searchText[start]) {
-			start--
-		}
-		for end < len(searchText) && !utf8.RuneStart(searchText[end]) {
-			end++
-		}
-		hit := CaptureEvidenceHit{CaptureEvent: event, Snippet: searchText[start:end], ByteOffset: start, OffsetEncoding: offsetEncoding}
-		out.Hits = append(out.Hits, hit)
 		if len(out.Hits) == in.Limit {
 			break
 		}
@@ -624,20 +745,34 @@ func (s *Service) CaptureEvidence(ctx context.Context, in CaptureEvidenceInput) 
 	return out, nil
 }
 
-// locateEvidenceMatch shares the focus multi-term scoring core with FetchPage
-// so plain-text evidence lookups search cleaned Markdown first (avoiding raw
-// HTML tag fragments) while preserving exact raw/regex verification semantics.
-func locateEvidenceMatch(rawText, rawBody string, event pipeline.CaptureEvent, isHTML, preferRawHTML bool, match *regexp.Regexp, multiTerms []string) (string, []int, string) {
+// locateEvidenceMatches prioritizes exact literal/regex occurrences (returning
+// multiple distinct non-overlapping spans up to maxHits) and only falls back to
+// multi-term block co-occurrence when ALL meaningful non-stopword terms appear
+// in the same evidence block, preventing single-stopword false positives.
+func locateEvidenceMatches(rawText, rawBody string, event pipeline.CaptureEvent, isHTML, preferRawHTML bool, match *regexp.Regexp, multiTerms []string, maxHits int) (string, [][]int, string) {
+	if maxHits <= 0 {
+		maxHits = 1
+	}
 	rawEncoding := ""
 	if event.CharsetDecode {
 		rawEncoding = "utf-8"
 	}
-	findIn := func(text string) []int {
-		if pos := match.FindStringIndex(text); pos != nil {
-			return pos
+	findIn := func(text string) [][]int {
+		if all := match.FindAllStringIndex(text, maxHits*6); len(all) > 0 {
+			selected := make([][]int, 0, min(maxHits, len(all)))
+			for _, pos := range all {
+				if len(selected) > 0 && pos[0]-selected[len(selected)-1][0] < 320 {
+					continue
+				}
+				selected = append(selected, pos)
+				if len(selected) == maxHits {
+					break
+				}
+			}
+			return selected
 		}
 		if len(multiTerms) > 1 {
-			cands, _ := scoreMultiTermFocusBlocks(text, multiTerms, 640)
+			cands, _ := scoreStrictAllTermsEvidenceBlocks(text, multiTerms, 640)
 			if len(cands) > 0 {
 				sort.SliceStable(cands, func(i, j int) bool {
 					if cands[i].score != cands[j].score {
@@ -645,29 +780,111 @@ func locateEvidenceMatch(rawText, rawBody string, event pipeline.CaptureEvent, i
 					}
 					return cands[i].match[0] < cands[j].match[0]
 				})
-				return cands[0].match
+				selected := make([][]int, 0, min(maxHits, len(cands)))
+				for _, c := range cands {
+					tooClose := false
+					for _, prev := range selected {
+						if absInt(c.match[0]-prev[0]) < 320 {
+							tooClose = true
+							break
+						}
+					}
+					if !tooClose {
+						selected = append(selected, c.match)
+						if len(selected) == maxHits {
+							break
+						}
+					}
+				}
+				return selected
 			}
 		}
 		return nil
 	}
 	if isHTML && !preferRawHTML {
 		rendered, _ := pipeline.RenderCaptureBody(rawBody, event)
-		if pos := findIn(rendered); pos != nil {
-			return rendered, pos, "rendered-markdown-utf-8"
+		if positions := findIn(rendered); len(positions) > 0 {
+			return rendered, positions, "rendered-markdown-utf-8"
 		}
-		if pos := findIn(rawText); pos != nil {
-			return rawText, pos, rawEncoding
+		if positions := findIn(rawText); len(positions) > 0 {
+			return rawText, positions, rawEncoding
 		}
 		return "", nil, ""
 	}
-	if pos := findIn(rawText); pos != nil {
-		return rawText, pos, rawEncoding
+	if positions := findIn(rawText); len(positions) > 0 {
+		return rawText, positions, rawEncoding
 	}
 	if isHTML {
 		rendered, _ := pipeline.RenderCaptureBody(rawBody, event)
-		if pos := findIn(rendered); pos != nil {
-			return rendered, pos, "rendered-markdown-utf-8"
+		if positions := findIn(rendered); len(positions) > 0 {
+			return rendered, positions, "rendered-markdown-utf-8"
 		}
 	}
 	return "", nil, ""
+}
+
+func scoreStrictAllTermsEvidenceBlocks(content string, terms []string, maxBytes int) ([]scoredFocusCandidate, int) {
+	if len(terms) < 2 || content == "" {
+		return nil, 0
+	}
+	lower := strings.ToLower(content)
+	step := max(256, min(maxBytes/2, 512))
+	blockLen := max(512, min(maxBytes, 1024))
+	var candidates []scoredFocusCandidate
+	totalHits := 0
+	for start := 0; start < len(lower); start += step {
+		s := start
+		for s < len(lower) && !utf8.RuneStart(lower[s]) {
+			s++
+		}
+		e := min(len(lower), s+blockLen)
+		for e > s && e < len(lower) && !utf8.RuneStart(lower[e]) {
+			e--
+		}
+		if s >= e {
+			break
+		}
+		chunk := lower[s:e]
+		distinct := 0
+		tfScore := 0.0
+		firstPos := -1
+		firstEnd := -1
+		for _, term := range terms {
+			idx := strings.Index(chunk, term)
+			if idx < 0 {
+				break
+			}
+			distinct++
+			count := strings.Count(chunk, term)
+			totalHits += count
+			tfScore += float64(min(count, 4)) * 10.0
+			if firstPos < 0 || idx < firstPos {
+				firstPos = idx
+				firstEnd = idx + len(term)
+			}
+		}
+		if distinct != len(terms) {
+			if e == len(lower) {
+				break
+			}
+			continue
+		}
+		anchorStart := min(len(content), s+firstPos)
+		for anchorStart < len(content) && !utf8.RuneStart(content[anchorStart]) {
+			anchorStart++
+		}
+		anchorEnd := min(len(content), s+firstEnd)
+		for anchorEnd > anchorStart && anchorEnd < len(content) && !utf8.RuneStart(content[anchorEnd]) {
+			anchorEnd--
+		}
+		score := (float64(distinct)*100.0 + tfScore) * tocPenaltyFactor(content, anchorStart, maxBytes)
+		candidates = append(candidates, scoredFocusCandidate{
+			match: []int{anchorStart, max(anchorStart, anchorEnd)},
+			score: score,
+		})
+		if e == len(lower) {
+			break
+		}
+	}
+	return candidates, totalHits
 }

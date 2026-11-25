@@ -23,10 +23,10 @@ const CompactLuaContract = `Sandbox globals: TARGET_URL (string), PARAMS (table)
 Functions:
 - http_request({url=..., method="GET", headers={...}, body="..."}) -> {ok, status, final_url, body, headers}
 - http_render(url[, wait_selector]) -> html, err (optional CDP sidecar; use only for dynamic SPA shells)
-- json_decode(str) -> table | html_find(html, css) -> text | html_find_all(html, css) -> {texts}
-- html_attr_all(html, css, attr) -> {values} | clean_text(str) -> str | url_resolve(base, rel) -> url
-- checkpoint.get() -> cursor_table|nil
-- checkpoint.save(cursor_table|nil, records_array) -- atomic batch upsert + CAS cursor advance (<=200 items/call)
+- json_decode(str) -> table | feed_parse(xml) -> {{id,title,link,published,summary,author,categories}}
+- html_select(html, item_css, {field="css"|"css@attr"|"@attr"}) -> {rows} (scoped per container; avoids misaligned arrays)
+- html_find(html, css) | html_find_all(html, css) | html_attr_all(html, css, attr) | clean_text(str) | url_resolve(base, rel)
+- checkpoint.get() -> cursor_table|nil | checkpoint.save(cursor_table|nil, records_array) (<=200 items/call)
 Return: return true, {items=records}`
 
 const probeCacheTTL = 10 * time.Minute
@@ -523,7 +523,10 @@ func buildDraftSpec(endpoint string, sum *JSONSummary) *DraftAPISpec {
 		return nil
 	}
 	mapping := make(map[string]string, len(sum.Fields))
-	for field := range sum.Fields {
+	for field, kind := range sum.Fields {
+		if strings.HasPrefix(field, "/") || kind == "object" || kind == "array" {
+			continue
+		}
 		mapping[field] = "/" + escapePointer(field)
 	}
 	pag := "none"

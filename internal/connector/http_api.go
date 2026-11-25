@@ -74,7 +74,11 @@ func executeHTTPAPIWithFetch(
 		maxPages = maxPagesOverride
 	}
 
-	state := apiCursorState{Page: 1}
+	startPage := 1
+	if spec.StartPage != nil && *spec.StartPage >= 0 {
+		startPage = *spec.StartPage
+	}
+	state := apiCursorState{Page: startPage}
 	if cp != nil && cp.Get != nil {
 		rawCP, err := cp.Get(ctx)
 		if err != nil {
@@ -83,15 +87,15 @@ func executeHTTPAPIWithFetch(
 		if rawCP != nil {
 			encoded, _ := json.Marshal(rawCP)
 			_ = json.Unmarshal(encoded, &state)
-			if state.Page <= 0 {
-				state.Page = 1
+			if state.Page < startPage {
+				state.Page = startPage
 			}
 		}
 	} else if params != nil {
-		if p, ok := asPositiveInt(params["page"]); ok {
+		if p, ok := asNonNegativeInt(params["page"]); ok && p >= startPage {
 			state.Page = p
 		}
-		if o, ok := asPositiveInt(params["offset"]); ok {
+		if o, ok := asNonNegativeInt(params["offset"]); ok {
 			state.Offset = o
 		}
 		if c, ok := params["cursor"].(string); ok && strings.TrimSpace(c) != "" {
@@ -303,20 +307,20 @@ func expandTemplate(tpl string, params map[string]any, state apiCursorState, pag
 	return out
 }
 
-func asPositiveInt(v any) (int, bool) {
+func asNonNegativeInt(v any) (int, bool) {
 	switch x := v.(type) {
 	case int:
-		return x, x > 0
+		return x, x >= 0
 	case int64:
-		return int(x), x > 0
+		return int(x), x >= 0
 	case float64:
-		return int(x), x > 0 && float64(int(x)) == x
+		return int(x), x >= 0 && float64(int(x)) == x
 	case json.Number:
-		if n, err := x.Int64(); err == nil && n > 0 {
+		if n, err := x.Int64(); err == nil && n >= 0 {
 			return int(n), true
 		}
 	case string:
-		if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil && n > 0 {
+		if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil && n >= 0 {
 			return n, true
 		}
 	}

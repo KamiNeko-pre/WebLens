@@ -16,7 +16,7 @@ import (
 const (
 	maxSiteLinks       = 24
 	maxSummaryFields   = 80
-	maxSampleRowFields = 24
+	maxSampleRowFields = 32
 )
 
 type scoredSiteLink struct {
@@ -236,23 +236,75 @@ func summarizeObject(obj map[string]any) (map[string]string, map[string]any, int
 		fields[k] = inferScalarKind(obj[k])
 	}
 
-	for _, k := range ordered {
+	addSampleScalar := func(key string, v any) {
 		if len(sample) >= maxSampleRowFields {
-			break
+			return
 		}
-		v := obj[k]
 		switch s := v.(type) {
 		case string:
 			if strings.TrimSpace(s) == "" {
-				continue
+				return
 			}
 			if utf8.RuneCountInString(s) > 160 {
-				sample[k] = truncateRunes(s, 160) + "..."
+				sample[key] = truncateRunes(s, 160) + "..."
 			} else {
-				sample[k] = s
+				sample[key] = s
 			}
 		case bool, json.Number, float64, int, int64:
-			sample[k] = v
+			sample[key] = v
+		}
+	}
+
+	for _, k := range ordered {
+		addSampleScalar(k, obj[k])
+	}
+
+	// Expand nested objects and first object elements of arrays up to depth 2
+	// using RFC 6901 JSON Pointer paths (e.g. "/pricing/prompt", "/vulnerabilities/0/first_patched_version")
+	// so callers can author http_api field_mapping without a second raw fetch.
+	var walkNested func(val any, ptrPrefix string, depth int)
+	walkNested = func(val any, ptrPrefix string, depth int) {
+		if depth > 2 || len(fields) >= maxSummaryFields {
+			return
+		}
+		switch node := val.(type) {
+		case map[string]any:
+			subKeys := make([]string, 0, len(node))
+			for sk := range node {
+				subKeys = append(subKeys, sk)
+			}
+			sort.Strings(subKeys)
+			for _, sk := range subKeys {
+				if len(fields) >= maxSummaryFields {
+					break
+				}
+				subPtr := ptrPrefix + "/" + escapePointer(sk)
+				sv := node[sk]
+				kind := inferScalarKind(sv)
+				if kind == "object" || kind == "array" {
+					if depth < 2 {
+						walkNested(sv, subPtr, depth+1)
+					} else {
+						fields[subPtr] = kind
+					}
+				} else {
+					fields[subPtr] = kind
+					addSampleScalar(subPtr, sv)
+				}
+			}
+		case []any:
+			if first := firstObjectRow(node); first != nil {
+				walkNested(first, ptrPrefix+"/0", depth+1)
+			}
+		}
+	}
+	for _, k := range ordered {
+		if len(fields) >= maxSummaryFields {
+			break
+		}
+		switch obj[k].(type) {
+		case map[string]any, []any:
+			walkNested(obj[k], "/"+escapePointer(k), 1)
 		}
 	}
 	return fields, sample, total
@@ -544,11 +596,15 @@ func ExtractDOMSummary(rawHTML string) ([]DOMSelectorSample, bool) {
 	}
 
 	rawLower := strings.ToLower(rawHTML)
+	hasExternalBundle := strings.Contains(rawLower, "<script") && (strings.Contains(rawLower, "src=") || strings.Contains(rawLower, `type="module"`))
 	spaShell := utf8.RuneCountInString(visibleText) < 200 && (strings.Contains(rawLower, `id="root"`) ||
 		strings.Contains(rawLower, `id="app"`) ||
 		strings.Contains(rawLower, `id="__next"`) ||
 		strings.Contains(rawLower, `id="__nuxt"`) ||
-		strings.Contains(rawLower, "enable javascript"))
+		strings.Contains(rawLower, `<app-root`) ||
+		strings.Contains(rawLower, `ng-version=`) ||
+		strings.Contains(rawLower, "enable javascript") ||
+		(utf8.RuneCountInString(visibleText) < 120 && hasExternalBundle))
 	return samples, spaShell
 }
 

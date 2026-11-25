@@ -55,6 +55,7 @@ type APISpecInput struct {
 	FieldMapping   map[string]string `json:"field_mapping,omitempty" jsonschema:"output_field -> JSON pointer map (omit to keep all fields)."`
 	Pagination     string            `json:"pagination,omitempty" jsonschema:"Pagination mode; auto-merges page_param with existing URL query params."`
 	PageParam      string            `json:"page_param,omitempty" jsonschema:"Pagination query param name (default page/offset/cursor)."`
+	StartPage      *int              `json:"start_page,omitempty" jsonschema:"Starting page index when pagination='page' (default 1; pass 0 for 0-indexed APIs)."`
 	NextCursorPath string            `json:"next_cursor_path,omitempty" jsonschema:"JSON pointer to next cursor when pagination='cursor'."`
 	MaxPages       int               `json:"max_pages,omitempty" jsonschema:"Max pages to fetch (default 5, max 20)."`
 }

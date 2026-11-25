@@ -119,6 +119,7 @@ type APISpec struct {
 	FieldMapping   map[string]string `json:"field_mapping,omitempty"`
 	Pagination     string            `json:"pagination,omitempty"` // none | page | cursor | offset
 	PageParam      string            `json:"page_param,omitempty"`
+	StartPage      *int              `json:"start_page,omitempty"`
 	NextCursorPath string            `json:"next_cursor_path,omitempty"`
 	MaxPages       int               `json:"max_pages,omitempty"`
 }

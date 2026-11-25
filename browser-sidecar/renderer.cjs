@@ -394,7 +394,9 @@ async function main() {
         reply(res, 413, { error: "page transfer budget exceeded" });
       } else {
         const reason = err && err.name ? err.name : "render_error";
-        reply(res, 502, { error: `browser could not render the target (${reason})` });
+        const firstLine = err && err.message ? String(err.message).split(/\r?\n/)[0].trim().slice(0, 160) : "";
+        const detail = firstLine ? `${reason}: ${firstLine}` : reason;
+        reply(res, 502, { error: `browser could not render the target (${detail})` });
       }
     } finally {
       clearTimeout(timeout);

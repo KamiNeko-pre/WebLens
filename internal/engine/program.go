@@ -188,6 +188,8 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 		"html_find_html":     dom.htmlFindHTML,
 		"html_find_all_html": dom.htmlFindAllHTML,
 		"html_attr_all":      dom.htmlAttrAll,
+		"html_select":        dom.htmlSelect,
+		"feed_parse":         FeedParse,
 		"source_text":        sourceText,
 		"clean_text":         cleanText,
 		"json_decode":        JSONDecode,

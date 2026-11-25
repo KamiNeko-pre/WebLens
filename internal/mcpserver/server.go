@@ -119,7 +119,7 @@ var propertyEnums = map[string][]any{
 	"use_browser":   {"auto", "always", "never"},
 	"pagination":    {"none", "page", "offset", "cursor"},
 	"export_format": {"json", "csv", "markdown"},
-	"op":            {"eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "prefix", "suffix", "regex"},
+	"op":            {"eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "prefix", "suffix", "regex", "exists", "is_null"},
 }
 
 func attachSchemaEnums(s *jsonschema.Schema, parentProp string) {
@@ -133,7 +133,7 @@ func attachSchemaEnums(s *jsonschema.Schema, parentProp string) {
 		if enums, ok := propertyEnums[name]; ok && prop.Type == "string" {
 			prop.Enum = enums
 			if name == "op" && parentProp == "filter" {
-				prop.Enum = []any{"eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "regex"}
+				prop.Enum = []any{"eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "regex", "exists", "is_null"}
 			}
 		} else if name == "type" && parentProp == "fields" && prop.Type == "string" {
 			prop.Enum = []any{"string", "number", "integer", "boolean", "string_array"}
