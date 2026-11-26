@@ -116,16 +116,26 @@ GoRelay 不内置聊天模型（不在工具内部嵌套 Agent 循环），完�
 
 ## 实测与评测
 
-### 1. v3 生产量级与故障演练基准（MySQL 8.4 `256 MiB` Buffer Pool + Redis 7.4，全量一轮实测）
+### 1. v3 生产量级与故障演练基准（MySQL 8.4 `256 MiB` Buffer Pool + Redis 7.4，Commit `e05a6ac` 全量实测）
 
-> 复现入口：`MYSQL_INTEGRATION_DSN="root:@tcp(127.0.0.1:3306)/gorelay?charset=utf8mb4&parseTime=True&loc=UTC" REDIS_ADDR="127.0.0.1:6379" go run ./cmd/bench-mcp -mode v3-rigor`
+> 复现入口：`MYSQL_INTEGRATION_DSN="root:@tcp(127.0.0.1:3306)/gorelay?charset=utf8mb4&parseTime=True&loc=UTC" REDIS_ADDR="127.0.0.1:6379" go run ./cmd/bench-mcp -mode v3-rigor`  
+> 完整测试报告、环境信息与 `EXPLAIN ANALYZE` 摘要见 [`docs/verification/benchmark_report.md`](docs/verification/benchmark_report.md)。
 
-| 评测维度 | 基准 / 公平对照条件 | GoRelay v3 实测结果 | 源码对照入口 |
+| 评测维度 | 基准 / 公平对照条件 | GoRelay v3 实测结果（`e05a6ac`） | 源码对照入口 |
 | :--- | :--- | :--- | :--- |
-| **安全隔离与双域名故障熔断 `E-Sec`** | 22 类纯安全/资源向量；双域 3 阶段压测（域 A 经历 `正常 → 429+350ms 慢故障 → 恢复` 与健康域 B 混跑，无治理 vs 单域名治理）；50 并发 `-child` 进程 | **`22/22` 向量全拦截**（含 IPv4-mapped/NAT64/6to4/Teredo、元数据、Render 前置 `<1ms` 拦截、`>5 MiB` 流式截断、`Lua` 上下文超时与 `-child` 零环境变量隔离）；<br>健康域 B P95 由 `365.92 ms` → **`35.07 ms`（`10.43×`）**、成功完成 **`178 → 3,427`（`19.25×`）**、故障域穿透 `182 → 24`、恢复后 `389/389` 自愈；<br>50 并发 `-child`（`cap=4`）：`50/50` 成功、`0` 泄露、P50 `183.06 ms` / P95 `302.44 ms` | `cmd/bench-mcp -mode v3-rigor` |
-| **双副本热点倾斜消融与 `1213` 死锁根治 `E-Hot`** | 2 独立副本 + 真实 MySQL + 20 源二八倾斜稳态压测（A 无去重 vs B 仅进程内 Singleflight vs C 两级全开）；另行 8 副本 100 波×8 并发直压同一热键（`800` 次冲突） | A **`36.55 QPS` / P95 `942.68 ms` / 回源占比 `100%`** → B **`113.41 QPS` / P95 `468.48 ms` / `32.79%`** → C **`194.93 QPS`（`5.33×` vs A、`1.72×` vs B）/ P95 `279.43 ms` / `21.51%`（vs B 再降 `34.4%`，总降 `78.5%`）/ `0` 报错**；<br>8 副本热键直压解决前实测触发 `182` 次 InnoDB `1213` 死锁，单连接 `GET_LOCK` 至 `COMMIT` 后释放修复后降至 **`0` 死锁、`0` 未捕获错、精准建单 `100`** | `cmd/bench-mcp -mode v3-rigor` |
-| **2 万任务扩展与 10 轮混沌故障 `E-Chaos`** | Outbox → Redis Streams → Worker 全链路（`10ms` 模拟 I/O）；5 轮 Redis 未认领丢消息 + 5 轮多页冻结唤醒僵尸写库 | `1 → 4 → 8 → 16` Workers 吞吐 **`23.77 → 83.82 → 150.63 → 257.95 tasks/s`（`10.85×`）**；**`20,000`** 积压 **`75.38 s`** 排空（`265.34 tasks/s`，Outbox 待发与 `PEL` 均归 `0`）；<br>10 轮故障 **`10/10（100%）`** 自动续跑、已提交页重抓 **`0`** 次、僵尸过期 CAS 写入 **`10/10`** 拦截、Gzip SHA-256 **`20/20`** 一致 | `cmd/bench-mcp -mode v3-rigor` |
-| **50 万行超大表覆盖索引与 `ngram` 全文检索 `E-SQL`** | `snapshot_blobs` **`500,001` 行（`956.28 MiB` > `256 MiB` InnoDB Buffer Pool）** 16 并发压测；5,000 双语切片 `ngram` 全文索引 | 旧二级索引物理页读 **`207,540`** / P95 **`1,869.18 ms`** / **`11.03 QPS`** → 复合覆盖索引 `idx_snapshot_source_cover`（`EXPLAIN Extra="Using index"`）物理页读 **`2,658`（`-98.72%`）** / P95 **`21.05 ms`（`-98.87%`）** / **`1,155.44 QPS`（`104.75×`）**；<br>5,000 双语切片 `FULLTEXT ngram` 16 并发检索命中率 **`100%`**、P95 `109.17 ms`、`222.24 QPS` | `cmd/bench-mcp -mode v3-rigor` |
+| **安全隔离与双域名故障熔断 `E-Sec`** | 22 类安全/资源向量；双域 15s 三阶段压测（2s 正常 + 8s 故障域 `429+350ms` 慢故障 + 5s 自愈，共享 8 槽池）；50 并发 `-child` 进程（`cap=4`） | **`22/22` 向量全拦截**（含 IPv4-mapped/NAT64/6to4/Teredo、元数据、Render 前置拦截、`>5 MiB` 流式截断、`Lua` 上下文超时与 `-child` 零环境变量隔离）；<br>健康域 B P95 由 `365.78 ms` → **`32.60 ms`（`-91.1%`，`11.22×`）**、完成量 **`175 → 3,421`（`19.55×`）**、故障域穿透 `179 → 24`、恢复后 `387/387` 自愈；<br>50 并发 `-child`：`50/50` 成功、`0` 凭据环境变量泄露、P50 `211.31 ms` / P95 `370.75 ms` | `cmd/bench-mcp -mode v3-rigor` |
+| **双副本热点倾斜消融与 `1213` 死锁根治 `E-Hot`** | 2 独立副本 + 真实 MySQL + 20 源二八倾斜稳态压测（A 无去重 vs B 仅进程内 Singleflight vs C 两级全开）；另行 `100` 轮 × `8` 并发直压同一热键（`800` 次冲突） | A **`28.29 QPS` / P95 `1,225.06 ms` / 回源占比 `100%`** → B **`85.18 QPS` / P95 `684.33 ms` / `33.11%`** → C **`155.37 QPS`（`5.49×` vs A、`1.82×` vs B）/ P95 `349.76 ms` / `21.90%`（vs B 再降 `33.86%`，总降 `78.10%`）/ `0` 报错**；<br>`100` 轮 × `8` 并发单热键直压：**`0` 次 InnoDB `1213` 死锁、`0` 未捕获错、精准建单 `100`** | `cmd/bench-mcp -mode v3-rigor` |
+| **2 万任务扩展与 10 轮混沌故障 `E-Chaos`** | Outbox → Redis Streams → Worker 全链路（`10ms` 模拟 I/O）；5 轮 Redis 未认领丢消息 + 5 轮多页冻结唤醒僵尸写库 | `1 → 4 → 8 → 16` Workers 吞吐 **`20.88 → 77.00 → 133.92 → 237.97 tasks/s`（`11.40×`）**；**`20,000`** 积压 **`88.20 s`** 排空（`226.76 tasks/s`，Outbox 待发与 `PEL` 均归 `0`）；<br>10 轮故障 **`10/10（100%）`** 自动恢复、故障恢复后已提交分页 **`0`** 次重复采集、僵尸过期 CAS 写入 **`10/10`** 拦截、Gzip SHA-256 **`20/20`** 一致 | `cmd/bench-mcp -mode v3-rigor` |
+| **50 万行超大表覆盖索引与 `ngram` 全文检索 `E-SQL`** | `snapshot_blobs` **`500,001` 行（`956.28 MiB` > `256 MiB` InnoDB Buffer Pool）** 16 并发压测；5,000 双语切片 `ngram` 检索基准 | 旧二级索引物理页读 **`207,019`** / P95 **`2,374.72 ms`** / **`9.00 QPS`** → 复合覆盖索引 `idx_snapshot_source_cover`（`EXPLAIN Extra="Using index"`）物理页读 **`2,644`（`-98.72%`）** / P95 **`26.84 ms`（`-98.87%`）** / **`968.35 QPS`（`107.59×`）**；<br>5,000 双语切片 `FULLTEXT ngram` 16 并发检索 P50 `70.16 ms` / P95 `107.98 ms` / `221.37 QPS` | `cmd/bench-mcp -mode v3-rigor` |
+
+### 实测验证报告索引（`docs/verification/`）
+
+| 报告文件 | 验证范围与边界 | 核心结果摘要 |
+| :--- | :--- | :--- |
+| [`docs/verification/benchmark_report.md`](docs/verification/benchmark_report.md) | `e05a6ac` 全量 `go vet` / `go test` 与 `v3-rigor` 四维隔离基准 | 24/24 测试包通过；健康域 P95 `365.8ms → 32.6ms`；两级去重 `5.49×` QPS；50 万行覆盖索引 P95 `2.37s → 26.8ms` |
+| [`docs/verification/drift_integration_report.md`](docs/verification/drift_integration_report.md) | `e05a6ac` Docker Compose 受控故障注入集成测试（非公网线上观测） | HTTP 200 字段改名、伪 200 WAF 页、DOM 改版归零 3/3 阻断覆写并保留原 MySQL 记录、持久化 `DriftEvent`；`v1 → v2 → rollback_to=1` 正常回滚 |
+| [`docs/verification/real_workflow_report.md`](docs/verification/real_workflow_report.md) | 原生 MCP 客户端 4 类未指定规则端到端任务（`d7f5756`）及 `e05a6ac` 回归 | 覆盖 18+ 异构公开数据源、沉淀 9 个连接器、214 次 MCP 调用、28/28 后台作业完成、0 条 Worker 异常日志 |
+| [`docs/verification/evidence_verification_report.md`](docs/verification/evidence_verification_report.md) | `e05a6ac` 40 条双语 5 类标注样本机制核验评测 | 直接核验与“MySQL `ngram` 召回 → 逐字核验”两阶段均为 `TP=8, FP=0, TN=32, FN=0`（受控机制验证） |
 
 ### 2. 陌生智能体 9 项跨站端到端公平对照（`/mcp/v3` vs `/mcp/v3-raw`，`N=1` 本地隔离回放）
 

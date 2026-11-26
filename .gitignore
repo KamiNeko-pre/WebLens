@@ -51,6 +51,12 @@ __pycache__/
 # Private plans, raw benchmark captures and local verification artifacts
 /docs/*
 !/docs/architecture-v2.md
+!/docs/verification/
+/docs/verification/*
+!/docs/verification/benchmark_report.md
+!/docs/verification/drift_integration_report.md
+!/docs/verification/real_workflow_report.md
+!/docs/verification/evidence_verification_report.md
 /deploy/*
 !/deploy/.env.example
 !/deploy/Caddyfile
