@@ -39,19 +39,21 @@ type FetchPageInput struct {
 }
 
 type FetchPageOutput struct {
-	Content       string        `json:"content"`
-	Format        string        `json:"format"`
-	FinalURL      string        `json:"final_url,omitempty"`
-	CaptureRef    string        `json:"capture_ref"`
-	ContentSHA256 string        `json:"content_sha256"`
-	Cached        bool          `json:"cached"`
-	Offset        int           `json:"offset"`
-	FocusHits     int           `json:"focus_hits"`
-	FocusWindows  []FocusWindow `json:"focus_windows,omitempty"`
-	Truncated     bool          `json:"truncated"`
-	NextOffset    int           `json:"next_offset,omitempty"`
-	Blocked       bool          `json:"blocked,omitempty"`
-	Warnings      []string      `json:"warnings,omitempty"`
+	Content        string        `json:"content"`
+	Format         string        `json:"format"`
+	FinalURL       string        `json:"final_url,omitempty"`
+	CaptureRef     string        `json:"capture_ref"`
+	ContentSHA256  string        `json:"content_sha256"`
+	Cached         bool          `json:"cached"`
+	Offset         int           `json:"offset"`
+	TotalBytes     int           `json:"total_bytes"`
+	FocusHits      int           `json:"focus_hits"`
+	FocusMatchMode string        `json:"focus_match_mode,omitempty"`
+	FocusWindows   []FocusWindow `json:"focus_windows,omitempty"`
+	Truncated      bool          `json:"truncated"`
+	NextOffset     int           `json:"next_offset,omitempty"`
+	Blocked        bool          `json:"blocked,omitempty"`
+	Warnings       []string      `json:"warnings,omitempty"`
 }
 
 type FocusWindow struct {
@@ -139,14 +141,15 @@ func (s *Service) FetchPage(ctx context.Context, in FetchPageInput) (FetchPageOu
 		}
 	}
 	content, format := pipeline.RenderCaptureBody(body, event)
-	page, start, focusHits, windows, focusErr := selectFocusedContent(content, in.Focus, in.Offset, maxBytes)
+	page, start, focusHits, focusMode, windows, focusErr := selectFocusedContent(content, in.Focus, in.Offset, maxBytes)
 	if focusErr != nil {
 		return FetchPageOutput{}, focusErr
 	}
 	end := start + len(page)
 	out := FetchPageOutput{
 		Content: page, Format: format, FinalURL: event.FinalURL, CaptureRef: event.CaptureID, ContentSHA256: event.ContentSHA256,
-		Cached: cached, Offset: start, FocusHits: focusHits, FocusWindows: windows, Truncated: start > 0 || end < len(content),
+		Cached: cached, Offset: start, TotalBytes: len(content), FocusHits: focusHits, FocusMatchMode: focusMode,
+		FocusWindows: windows, Truncated: end < len(content),
 		Blocked: blocked, Warnings: warnings,
 	}
 	if end < len(content) {
@@ -160,33 +163,88 @@ type scoredFocusCandidate struct {
 	score float64
 }
 
-func selectFocusedContent(content, rawFocus string, offset, maxBytes int) (page string, start, focusHits int, windows []FocusWindow, err error) {
+func compileWhitespacePhraseRegex(raw string) *regexp.Regexp {
+	parts := strings.Fields(strings.TrimSpace(raw))
+	if len(parts) < 2 {
+		return nil
+	}
+	quoted := make([]string, len(parts))
+	for i, part := range parts {
+		quoted[i] = regexp.QuoteMeta(part)
+	}
+	re, err := regexp.Compile("(?i)" + strings.Join(quoted, `\s+`))
+	if err != nil {
+		return nil
+	}
+	return re
+}
+
+func selectFocusedContent(content, rawFocus string, offset, maxBytes int) (page string, start, focusHits int, focusMode string, windows []FocusWindow, err error) {
+	if offset > len(content) || (offset < len(content) && !utf8.RuneStart(content[offset])) {
+		return "", 0, 0, "", nil, fmt.Errorf("offset must identify a UTF-8 boundary within content")
+	}
 	start = offset
 	width := maxBytes
-	if focus := strings.TrimSpace(rawFocus); focus != "" && offset == 0 {
-		exact := regexp.MustCompile("(?i)"+regexp.QuoteMeta(focus)).FindAllStringIndex(content, maxFocusHits)
+	if focus := strings.TrimSpace(rawFocus); focus != "" {
+		sub := content[offset:]
 		var candidates []scoredFocusCandidate
+		exact := regexp.MustCompile("(?i)"+regexp.QuoteMeta(focus)).FindAllStringIndex(sub, maxFocusHits)
 		if len(exact) > 0 {
+			focusMode = "exact"
 			focusHits = len(exact)
 			candidates = make([]scoredFocusCandidate, 0, len(exact))
 			for idx, m := range exact {
+				abs := []int{m[0] + offset, m[1] + offset}
 				sc := 100.0 + float64(max(0, 10-idx))*0.1
-				sc *= tocPenaltyFactor(content, m[0], maxBytes)
-				candidates = append(candidates, scoredFocusCandidate{match: m, score: sc})
+				sc *= tocPenaltyFactor(content, abs[0], maxBytes)
+				candidates = append(candidates, scoredFocusCandidate{match: abs, score: sc})
 			}
-		} else {
-			terms := extractFocusTerms(focus)
-			if len(terms) > 1 || (len(terms) == 1 && !strings.EqualFold(terms[0], focus)) {
-				candidates, focusHits = scoreMultiTermFocusBlocks(content, terms, maxBytes)
+		} else if phraseRe := compileWhitespacePhraseRegex(focus); phraseRe != nil {
+			if phraseMatches := phraseRe.FindAllStringIndex(sub, maxFocusHits); len(phraseMatches) > 0 {
+				focusMode = "exact_phrase"
+				focusHits = len(phraseMatches)
+				candidates = make([]scoredFocusCandidate, 0, len(phraseMatches))
+				for idx, m := range phraseMatches {
+					abs := []int{m[0] + offset, m[1] + offset}
+					sc := 95.0 + float64(max(0, 10-idx))*0.1
+					sc *= tocPenaltyFactor(content, abs[0], maxBytes)
+					candidates = append(candidates, scoredFocusCandidate{match: abs, score: sc})
+				}
 			}
 		}
-		if len(candidates) > 0 && len(content) > maxBytes {
-			sort.SliceStable(candidates, func(i, j int) bool {
-				if candidates[i].score != candidates[j].score {
-					return candidates[i].score > candidates[j].score
+		if len(candidates) == 0 {
+			terms := evidenceMeaningfulTerms(extractFocusTerms(focus))
+			if len(terms) >= 2 {
+				rawCands, hits := scoreStrictAllTermsEvidenceBlocks(sub, terms, maxBytes)
+				if len(rawCands) > 0 {
+					focusMode = "all_terms"
+					focusHits = hits
+					candidates = make([]scoredFocusCandidate, 0, len(rawCands))
+					for _, c := range rawCands {
+						candidates = append(candidates, scoredFocusCandidate{
+							match: []int{c.match[0] + offset, c.match[1] + offset},
+							score: c.score,
+						})
+					}
 				}
-				return candidates[i].match[0] < candidates[j].match[0]
-			})
+			}
+		}
+		if len(candidates) == 0 {
+			focusMode = "none"
+		} else if len(content) > maxBytes {
+			if offset > 0 {
+				// Forward paging from a non-zero offset advances monotonically by position.
+				sort.SliceStable(candidates, func(i, j int) bool {
+					return candidates[i].match[0] < candidates[j].match[0]
+				})
+			} else {
+				sort.SliceStable(candidates, func(i, j int) bool {
+					if candidates[i].score != candidates[j].score {
+						return candidates[i].score > candidates[j].score
+					}
+					return candidates[i].match[0] < candidates[j].match[0]
+				})
+			}
 			selected := [][]int{candidates[0].match}
 			for _, cand := range candidates[1:] {
 				farEnough := true
@@ -210,15 +268,15 @@ func selectFocusedContent(content, rawFocus string, offset, maxBytes int) (page 
 					windows = append(windows, FocusWindow{Offset: winOffset, Content: trimSearchContent(content[winOffset:], width)})
 				}
 			}
-			if selected[0][1] > width || selected[0][0] > width/2 {
-				start = focusWindowStart(content, selected[0], width)
+			if offset > 0 || selected[0][1] > width || selected[0][0] > width/2 {
+				start = max(offset, focusWindowStart(content, selected[0], width))
 			}
 		}
 	}
 	if start > len(content) || (start < len(content) && !utf8.RuneStart(content[start])) {
-		return "", 0, 0, nil, fmt.Errorf("offset must identify a UTF-8 boundary within content")
+		return "", 0, 0, "", nil, fmt.Errorf("offset must identify a UTF-8 boundary within content")
 	}
-	return trimSearchContent(content[start:], width), start, focusHits, windows, nil
+	return trimSearchContent(content[start:], width), start, focusHits, focusMode, windows, nil
 }
 
 func absInt(v int) int {
@@ -389,21 +447,7 @@ func captureURL(raw string) (string, error) {
 }
 
 func isHTTPBlockEscalatable(err error) bool {
-	if err == nil {
-		return false
-	}
-	var ge *fetchgov.GovernanceError
-	if errors.As(err, &ge) {
-		switch ge.Code {
-		case fetchgov.ErrCodeAuthRequired, fetchgov.ErrCodeChallengeBlocked:
-			return true
-		case fetchgov.ErrCodeCircuitOpen:
-			return ge.StatusCode == http.StatusForbidden
-		default:
-			return false
-		}
-	}
-	return strings.Contains(err.Error(), "upstream HTTP status 403")
+	return fetchgov.IsPlainHTTPBlockError(err)
 }
 
 func (s *Service) capturePageWithFallback(ctx context.Context, target string, refresh bool) (pipeline.CaptureEvent, bool, string, error) {
@@ -490,6 +534,13 @@ func (s *Service) acquireHTTPCapture(ctx context.Context, target, profile string
 		return pipeline.CaptureEvent{}, err
 	}
 	if resp.Receipt.Status < http.StatusOK || resp.Receipt.Status >= http.StatusMultipleChoices {
+		excerpt := strings.TrimSpace(pipeline.SanitizeText(resp.Body))
+		if len(excerpt) > 240 {
+			excerpt = excerpt[:240]
+		}
+		if excerpt != "" {
+			return pipeline.CaptureEvent{}, fmt.Errorf("upstream HTTP status %d: %s", resp.Receipt.Status, excerpt)
+		}
 		return pipeline.CaptureEvent{}, fmt.Errorf("upstream HTTP status %d", resp.Receipt.Status)
 	}
 	if rejectCaptcha && fetchgov.IsCaptchaHTML(resp.Receipt.Headers["content-type"], resp.Body) {
@@ -512,6 +563,7 @@ type CaptureEvidenceInput struct {
 type CaptureEvidenceHit struct {
 	pipeline.CaptureEvent
 	MatchedQuery   string `json:"matched_query,omitempty"`
+	MatchMode      string `json:"match_mode,omitempty"`
 	Snippet        string `json:"snippet"`
 	ByteOffset     int    `json:"byte_offset"`
 	OffsetEncoding string `json:"byte_offset_encoding,omitempty"`
@@ -545,8 +597,9 @@ func evidenceMeaningfulTerms(terms []string) []string {
 
 type compiledEvidenceQuery struct {
 	raw           string
+	isRegex       bool
 	match         *regexp.Regexp
-	multiTerms    []string
+	phraseMatch   *regexp.Regexp
 	preferRawHTML bool
 }
 
@@ -567,16 +620,15 @@ func compileEvidenceQuery(raw string, isRegex bool) (compiledEvidenceQuery, erro
 	if err != nil {
 		return compiledEvidenceQuery{}, fmt.Errorf("invalid query %q: %w", trimmed, err)
 	}
-	var multiTerms []string
+	var phraseRe *regexp.Regexp
 	if !isRegex && trimmed != "" {
-		if terms := extractFocusTerms(trimmed); len(terms) > 1 {
-			multiTerms = evidenceMeaningfulTerms(terms)
-		}
+		phraseRe = compileWhitespacePhraseRegex(trimmed)
 	}
 	return compiledEvidenceQuery{
 		raw:           trimmed,
+		isRegex:       isRegex,
 		match:         re,
-		multiTerms:    multiTerms,
+		phraseMatch:   phraseRe,
 		preferRawHTML: isRegex || strings.ContainsAny(trimmed, "<>"),
 	}, nil
 }
@@ -709,10 +761,13 @@ func (s *Service) CaptureEvidence(ctx context.Context, in CaptureEvidenceInput) 
 			if remaining <= 0 {
 				break
 			}
-			searchText, positions, offsetEncoding := locateEvidenceMatches(capItem.rawText, capItem.rawBody, capItem.event, capItem.isHTML, cq.preferRawHTML, cq.match, cq.multiTerms, remaining)
+			searchText, positions, offsetEncoding, matchMode := locateEvidenceMatches(capItem.rawText, capItem.rawBody, capItem.event, capItem.isHTML, cq, remaining)
 			for _, pos := range positions {
-				start := max(0, pos[0]-160)
-				end := min(len(searchText), max(pos[0]+320, min(pos[1]+160, pos[0]+1024)))
+				start := max(0, pos[0]-140)
+				end := min(len(searchText), max(pos[1]+160, pos[0]+320))
+				if end-start > 1024 && pos[1] <= start+1024 {
+					end = start + 1024
+				}
 				for start > 0 && !utf8.RuneStart(searchText[start]) {
 					start--
 				}
@@ -721,6 +776,7 @@ func (s *Service) CaptureEvidence(ctx context.Context, in CaptureEvidenceInput) 
 				}
 				hit := CaptureEvidenceHit{
 					CaptureEvent:   capItem.event,
+					MatchMode:      matchMode,
 					Snippet:        searchText[start:end],
 					ByteOffset:     start,
 					OffsetEncoding: offsetEncoding,
@@ -745,11 +801,14 @@ func (s *Service) CaptureEvidence(ctx context.Context, in CaptureEvidenceInput) 
 	return out, nil
 }
 
-// locateEvidenceMatches prioritizes exact literal/regex occurrences (returning
-// multiple distinct non-overlapping spans up to maxHits) and only falls back to
-// multi-term block co-occurrence when ALL meaningful non-stopword terms appear
-// in the same evidence block, preventing single-stopword false positives.
-func locateEvidenceMatches(rawText, rawBody string, event pipeline.CaptureEvent, isHTML, preferRawHTML bool, match *regexp.Regexp, multiTerms []string, maxHits int) (string, [][]int, string) {
+// locateEvidenceMatches enforces verbatim evidence verification:
+//  1. Exact literal or RE2 regex match ("exact" / "regex").
+//  2. Whitespace-collapsed exact phrase match ("exact_phrase", preserving exact
+//     word order and adjacency across line wraps/HTML whitespace).
+//
+// It NEVER silently degrades to unordered bag-of-words co-occurrence, preventing
+// false-positive citations in unrelated sections of dense technical documents.
+func locateEvidenceMatches(rawText, rawBody string, event pipeline.CaptureEvent, isHTML bool, cq compiledEvidenceQuery, maxHits int) (string, [][]int, string, string) {
 	if maxHits <= 0 {
 		maxHits = 1
 	}
@@ -757,70 +816,54 @@ func locateEvidenceMatches(rawText, rawBody string, event pipeline.CaptureEvent,
 	if event.CharsetDecode {
 		rawEncoding = "utf-8"
 	}
-	findIn := func(text string) [][]int {
-		if all := match.FindAllStringIndex(text, maxHits*6); len(all) > 0 {
-			selected := make([][]int, 0, min(maxHits, len(all)))
-			for _, pos := range all {
-				if len(selected) > 0 && pos[0]-selected[len(selected)-1][0] < 320 {
-					continue
-				}
-				selected = append(selected, pos)
-				if len(selected) == maxHits {
-					break
-				}
+	selectDistinct := func(all [][]int) [][]int {
+		selected := make([][]int, 0, min(maxHits, len(all)))
+		for _, pos := range all {
+			if len(selected) > 0 && pos[0]-selected[len(selected)-1][0] < 320 {
+				continue
 			}
-			return selected
-		}
-		if len(multiTerms) > 1 {
-			cands, _ := scoreStrictAllTermsEvidenceBlocks(text, multiTerms, 640)
-			if len(cands) > 0 {
-				sort.SliceStable(cands, func(i, j int) bool {
-					if cands[i].score != cands[j].score {
-						return cands[i].score > cands[j].score
-					}
-					return cands[i].match[0] < cands[j].match[0]
-				})
-				selected := make([][]int, 0, min(maxHits, len(cands)))
-				for _, c := range cands {
-					tooClose := false
-					for _, prev := range selected {
-						if absInt(c.match[0]-prev[0]) < 320 {
-							tooClose = true
-							break
-						}
-					}
-					if !tooClose {
-						selected = append(selected, c.match)
-						if len(selected) == maxHits {
-							break
-						}
-					}
-				}
-				return selected
+			selected = append(selected, pos)
+			if len(selected) == maxHits {
+				break
 			}
 		}
-		return nil
+		return selected
 	}
-	if isHTML && !preferRawHTML {
+	findIn := func(text string) ([][]int, string) {
+		if all := cq.match.FindAllStringIndex(text, maxHits*6); len(all) > 0 {
+			mode := "exact"
+			if cq.isRegex {
+				mode = "regex"
+			}
+			return selectDistinct(all), mode
+		}
+		if !cq.isRegex && cq.phraseMatch != nil {
+			if all := cq.phraseMatch.FindAllStringIndex(text, maxHits*6); len(all) > 0 {
+				return selectDistinct(all), "exact_phrase"
+			}
+		}
+		return nil, ""
+	}
+	if isHTML && !cq.preferRawHTML {
 		rendered, _ := pipeline.RenderCaptureBody(rawBody, event)
-		if positions := findIn(rendered); len(positions) > 0 {
-			return rendered, positions, "rendered-markdown-utf-8"
+		if positions, mode := findIn(rendered); len(positions) > 0 {
+			return rendered, positions, "rendered-markdown-utf-8", mode
 		}
-		if positions := findIn(rawText); len(positions) > 0 {
-			return rawText, positions, rawEncoding
+		if positions, mode := findIn(rawText); len(positions) > 0 {
+			return rawText, positions, rawEncoding, mode
 		}
-		return "", nil, ""
+		return "", nil, "", ""
 	}
-	if positions := findIn(rawText); len(positions) > 0 {
-		return rawText, positions, rawEncoding
+	if positions, mode := findIn(rawText); len(positions) > 0 {
+		return rawText, positions, rawEncoding, mode
 	}
 	if isHTML {
 		rendered, _ := pipeline.RenderCaptureBody(rawBody, event)
-		if positions := findIn(rendered); len(positions) > 0 {
-			return rendered, positions, "rendered-markdown-utf-8"
+		if positions, mode := findIn(rendered); len(positions) > 0 {
+			return rendered, positions, "rendered-markdown-utf-8", mode
 		}
 	}
-	return "", nil, ""
+	return "", nil, "", ""
 }
 
 func scoreStrictAllTermsEvidenceBlocks(content string, terms []string, maxBytes int) ([]scoredFocusCandidate, int) {

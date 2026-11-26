@@ -165,7 +165,7 @@ type DOMObservation struct {
 	Matches      int    `json:"matches"`
 }
 
-type domInput struct{ kind, source string }
+type domInput struct{ kind, source, url string }
 
 type domCache struct {
 	html            string
@@ -181,8 +181,22 @@ func newDOMCache() *domCache {
 }
 
 func (cache *domCache) observeSource(body string) {
+	cache.observeSourceURL(body, "")
+}
+
+func (cache *domCache) observeSourceURL(body, sourceURL string) {
 	sum := sha256.Sum256([]byte(body))
-	cache.inputs[body] = domInput{kind: "source_html", source: hex.EncodeToString(sum[:])}
+	cache.inputs[body] = domInput{kind: "source_html", source: hex.EncodeToString(sum[:]), url: strings.TrimSpace(sourceURL)}
+}
+
+func (cache *domCache) sourceURL(body string) string {
+	if cache == nil {
+		return ""
+	}
+	if in, ok := cache.inputs[body]; ok {
+		return in.url
+	}
+	return ""
 }
 
 func (cache *domCache) observeValue(input, value, kind string) {

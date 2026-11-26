@@ -28,34 +28,34 @@ func TestSelectFocusedContentMultiTermAndTOCDownweight(t *testing.T) {
 	doc := toc + "\n\n" + filler + body
 
 	// 1. Multi-term query should find the prose section even when terms aren't contiguous.
-	page, start, hits, _, err := selectFocusedContent(doc, "rate limit retry backoff", 0, 400)
+	page, start, hits, mode, _, err := selectFocusedContent(doc, "rate limit retry backoff", 0, 400)
 	if err != nil {
 		t.Fatalf("selectFocusedContent failed: %v", err)
 	}
-	if hits == 0 || start == 0 || !strings.Contains(page, "exponential backoff") {
-		t.Fatalf("expected multi-term focus to land on Reliability Guide prose, got start=%d hits=%d page=%q", start, hits, page)
+	if hits == 0 || start == 0 || mode != "all_terms" || !strings.Contains(page, "exponential backoff") {
+		t.Fatalf("expected multi-term focus to land on Reliability Guide prose, got start=%d hits=%d mode=%q page=%q", start, hits, mode, page)
 	}
 
 	// 2. Exact literal appearing in both TOC and prose should prefer prose over TOC.
-	pageExact, startExact, hitsExact, _, err := selectFocusedContent(doc, "Rate Limit", 0, 350)
+	pageExact, startExact, hitsExact, modeExact, _, err := selectFocusedContent(doc, "Rate Limit", 0, 350)
 	if err != nil {
 		t.Fatalf("selectFocusedContent exact failed: %v", err)
 	}
-	if hitsExact < 2 || !strings.Contains(pageExact, "HTTP 429") || startExact < len(toc) {
-		t.Fatalf("expected TOC downweight to prefer prose section over TOC, got start=%d hits=%d page=%q", startExact, hitsExact, pageExact)
+	if hitsExact < 2 || modeExact != "exact" || !strings.Contains(pageExact, "HTTP 429") || startExact < len(toc) {
+		t.Fatalf("expected TOC downweight to prefer prose section over TOC, got start=%d hits=%d mode=%q page=%q", startExact, hitsExact, modeExact, pageExact)
 	}
 
-	// 3. Zero-hit focus must fall back cleanly to document lead with focus_hits=0.
-	lead, leadStart, leadHits, _, err := selectFocusedContent(doc, "nonexistent-symbol-xyz", 0, 200)
-	if err != nil || leadStart != 0 || leadHits != 0 || !strings.HasPrefix(lead, "## Contents") {
-		t.Fatalf("expected 0-hit fallback to lead, got start=%d hits=%d err=%v lead=%q", leadStart, leadHits, err, lead)
+	// 3. Zero-hit focus must fall back cleanly to document lead with focus_hits=0 and mode="none".
+	lead, leadStart, leadHits, leadMode, _, err := selectFocusedContent(doc, "nonexistent-symbol-xyz", 0, 200)
+	if err != nil || leadStart != 0 || leadHits != 0 || leadMode != "none" || !strings.HasPrefix(lead, "## Contents") {
+		t.Fatalf("expected 0-hit fallback to lead, got start=%d hits=%d mode=%q err=%v lead=%q", leadStart, leadHits, leadMode, err, lead)
 	}
 
 	// 4. Symbol-rich literal like C++ must still match exactly.
 	codeDoc := filler + "\n\nWe benchmarked C++ and sync.OnceFunc under high contention.\n"
-	symPage, _, symHits, _, err := selectFocusedContent(codeDoc, "C++", 0, 240)
-	if err != nil || symHits != 1 || !strings.Contains(symPage, "sync.OnceFunc") {
-		t.Fatalf("expected exact symbol match for C++, got hits=%d err=%v page=%q", symHits, err, symPage)
+	symPage, _, symHits, symMode, _, err := selectFocusedContent(codeDoc, "C++", 0, 240)
+	if err != nil || symHits != 1 || symMode != "exact" || !strings.Contains(symPage, "sync.OnceFunc") {
+		t.Fatalf("expected exact symbol match for C++, got hits=%d mode=%q err=%v page=%q", symHits, symMode, err, symPage)
 	}
 }
 
@@ -120,19 +120,38 @@ func TestCaptureEvidenceCleanMarkdownMultiTermAndRawHTMLPreserved(t *testing.T) 
 		t.Fatalf("expected FinalURL populated on FetchPageOutput, got %+v", fetched)
 	}
 
-	// 1. Multi-term query should match cleaned Markdown without raw HTML tag noise.
-	multi, err := svc.CaptureEvidence(context.Background(), CaptureEvidenceInput{
+	// 1. Verbatim phrase query must match clean Markdown without raw HTML tag noise.
+	exactHit, err := svc.CaptureEvidence(context.Background(), CaptureEvidenceInput{
+		CaptureRefs: []string{fetched.CaptureRef},
+		Query:       "Primary service written in Golang handles concurrent pools.",
+	})
+	if err != nil || len(exactHit.Hits) != 1 || exactHit.Hits[0].MatchMode != "exact" {
+		t.Fatalf("expected exact clean-Markdown evidence hit, got hits=%+v err=%v", exactHit.Hits, err)
+	}
+	if strings.Contains(exactHit.Hits[0].Snippet, "data-v-abc123") || !strings.Contains(exactHit.Hits[0].Snippet, "Golang") {
+		t.Fatalf("expected clean readable snippet without raw HTML attributes, got %q", exactHit.Hits[0].Snippet)
+	}
+
+	// 2. Non-contiguous words across different sentences must NOT fabricate a false-positive verbatim hit.
+	scattered, err := svc.CaptureEvidence(context.Background(), CaptureEvidenceInput{
 		CaptureRefs: []string{fetched.CaptureRef},
 		Query:       "Golang MCP",
 	})
-	if err != nil || len(multi.Hits) != 1 {
-		t.Fatalf("expected multi-term evidence hit, got hits=%+v err=%v", multi.Hits, err)
-	}
-	if strings.Contains(multi.Hits[0].Snippet, "data-v-abc123") || !strings.Contains(multi.Hits[0].Snippet, "Golang") {
-		t.Fatalf("expected clean readable snippet without raw HTML attributes, got %q", multi.Hits[0].Snippet)
+	if err != nil || len(scattered.Hits) != 0 {
+		t.Fatalf("expected zero false-positive hits for non-contiguous literal query, got hits=%+v err=%v", scattered.Hits, err)
 	}
 
-	// 2. Raw HTML markup query must still match archived raw bytes directly.
+	// 3. Explicit regex mode still supports non-contiguous cross-sentence matching when requested.
+	regexHit, err := svc.CaptureEvidence(context.Background(), CaptureEvidenceInput{
+		CaptureRefs: []string{fetched.CaptureRef},
+		Query:       `(?s)Golang.*MCP`,
+		Regex:       true,
+	})
+	if err != nil || len(regexHit.Hits) != 1 || regexHit.Hits[0].MatchMode != "regex" {
+		t.Fatalf("expected regex evidence hit, got hits=%+v err=%v", regexHit.Hits, err)
+	}
+
+	// 4. Raw HTML markup query must still match archived raw bytes directly.
 	rawHit, err := svc.CaptureEvidence(context.Background(), CaptureEvidenceInput{
 		CaptureRefs: []string{fetched.CaptureRef},
 		Query:       "<!-- raw-audit-token -->",

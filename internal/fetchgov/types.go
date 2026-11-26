@@ -2,7 +2,10 @@ package fetchgov
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
 	"gorelay/internal/acquisition"
@@ -47,6 +50,29 @@ func (e *GovernanceError) Error() string {
 }
 
 func (e *GovernanceError) Unwrap() error { return e.Err }
+
+// IsPlainHTTPBlockError reports whether err represents a plain-HTTP-only block
+// (403 challenge/auth block or a plain-HTTP circuit breaker tripped by one) that
+// is eligible for automatic escalation to an isolated headless browser.
+// Rate limits (429), robots.txt blocks, SSRF blocks, and browser-level circuits
+// ALWAYS return false.
+func IsPlainHTTPBlockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ge *GovernanceError
+	if errors.As(err, &ge) {
+		switch ge.Code {
+		case ErrCodeAuthRequired, ErrCodeChallengeBlocked:
+			return true
+		case ErrCodeCircuitOpen:
+			return ge.StatusCode == http.StatusForbidden
+		default:
+			return false
+		}
+	}
+	return strings.Contains(err.Error(), "upstream HTTP status 403")
+}
 
 // AuthProfile configures legitimate connector credentials without storing secrets
 // inside connector definitions or logs.

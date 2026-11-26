@@ -330,8 +330,10 @@ func (s *Store) IngestBatchTx(ctx context.Context, tx *gorm.DB, in IngestInput) 
 	}
 
 	urlToRef := make(map[string]string, len(in.Evidence)*4)
+	refToURL := make(map[string]string, len(in.Evidence))
 	pendingGzips := make([]pendingSnapshotWrite, 0, len(in.Evidence))
 	var singleEvidenceRef string
+	var singleEvidenceURL string
 	evidenceCount := 0
 	stagedIdx := 0
 	for _, ev := range in.Evidence {
@@ -384,10 +386,19 @@ func (s *Store) IngestBatchTx(ctx context.Context, tx *gorm.DB, in IngestInput) 
 			}
 			pendingGzips = append(pendingGzips, pendingSnapshotWrite{gzPath: gzPath, body: ev.Body})
 		}
+		evURL := strings.TrimSpace(ev.Receipt.URL)
+		if evURL == "" {
+			evURL = strings.TrimSpace(ev.Receipt.RequestedURL)
+		}
+		if evURL != "" && ref != "" {
+			refToURL[ref] = evURL
+		}
 		if evidenceCount == 1 {
 			singleEvidenceRef = ref
+			singleEvidenceURL = evURL
 		} else {
 			singleEvidenceRef = ""
+			singleEvidenceURL = ""
 		}
 		registerEvidenceURLs(urlToRef, ref, ev)
 		out.SnapshotRefs = append(out.SnapshotRefs, ref)
@@ -485,6 +496,13 @@ func (s *Store) IngestBatchTx(ctx context.Context, tx *gorm.DB, in IngestInput) 
 		if !in.StageOnly {
 			isCurrent = &currentTrue
 		}
+		rowSourceURL := strings.TrimSpace(proj.SourceURL)
+		if rowSourceURL == "" && ref != "" {
+			rowSourceURL = refToURL[ref]
+		}
+		if rowSourceURL == "" {
+			rowSourceURL = singleEvidenceURL
+		}
 		rec := SourceRecord{
 			SourceID:         in.SourceID,
 			EntityKey:        proj.EntityKey,
@@ -495,7 +513,7 @@ func (s *Store) IngestBatchTx(ctx context.Context, tx *gorm.DB, in IngestInput) 
 			PayloadJSON:      proj.PayloadJSON,
 			SnapshotRef:      ref,
 			Provenance:       provenance,
-			SourceURL:        proj.SourceURL,
+			SourceURL:        rowSourceURL,
 			FetchedAt:        now,
 		}
 		if err := tx.WithContext(ctx).Create(&rec).Error; err != nil {

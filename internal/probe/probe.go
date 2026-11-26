@@ -21,12 +21,13 @@ import (
 // agents write valid gopher-lua connectors on the first pass.
 const CompactLuaContract = `Sandbox globals: TARGET_URL (string), PARAMS (table).
 Functions:
-- http_request({url=..., method="GET", headers={...}, body="..."}) -> {ok, status, final_url, body, headers}
+- http_request({url=..., method="GET", headers={...}, body="..."}) -> {ok, status, final_url, body, headers, error?}
 - http_render(url[, wait_selector]) -> html, err (optional CDP sidecar; use only for dynamic SPA shells)
 - json_decode(str) -> table | feed_parse(xml) -> {{id,title,link,published,summary,author,categories}}
 - html_select(html, item_css, {field="css"|"css@attr"|"@attr"}) -> {rows} (scoped per container; avoids misaligned arrays)
 - html_find(html, css) | html_find_all(html, css) | html_attr_all(html, css, attr) | clean_text(str) | url_resolve(base, rel)
 - checkpoint.get() -> cursor_table|nil | checkpoint.save(cursor_table|nil, records_array) (<=200 items/call)
+Provenance: single-page fetches bind _capture_ref/_source_url automatically; multi-page loops auto-bind per checkpoint.save page (or set source_url=res.final_url per item when combining multiple URLs).
 Return: return true, {items=records}`
 
 const probeCacheTTL = 10 * time.Minute
@@ -98,13 +99,75 @@ func (p *Prober) LookupRecent(targetURL, authProfile string) (acquisition.Respon
 	return entry.resp, ok
 }
 
-// LookupReference only returns the exact request representation that created the reference.
+// LookupReference returns the probed response for ref if it matches authProfile and
+// targetURL (or the probe's final redirected URL).
 func (p *Prober) LookupReference(ref, targetURL, authProfile string) (acquisition.Response, bool) {
+	resp, _, ok := p.LookupReferenceAny(ref, authProfile, targetURL)
+	return resp, ok
+}
+
+// LookupReferenceAny resolves a probe_ref against authProfile and optional candidate URLs.
+// When candidateURLs are non-empty, at least one must match the probed targetURL or final URL.
+// It also returns the probed targetURL (if ref exists for profile) for clear diagnostics.
+func (p *Prober) LookupReferenceAny(ref, authProfile string, candidateURLs ...string) (acquisition.Response, string, bool) {
 	entry, ok := p.lookup(ref)
-	if !ok || entry.targetURL != targetURL || entry.profile != authProfile {
-		return acquisition.Response{}, false
+	if !ok || entry.profile != authProfile {
+		return acquisition.Response{}, "", false
 	}
-	return entry.resp, true
+	nonEmpty := 0
+	for _, cand := range candidateURLs {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			continue
+		}
+		nonEmpty++
+		if urlsMatchForProbeRef(cand, entry.targetURL) || (entry.resp.Receipt.URL != "" && urlsMatchForProbeRef(cand, entry.resp.Receipt.URL)) {
+			return entry.resp, entry.targetURL, true
+		}
+	}
+	if nonEmpty == 0 && entry.targetURL != "" {
+		return entry.resp, entry.targetURL, true
+	}
+	return acquisition.Response{}, entry.targetURL, false
+}
+
+// urlsMatchForProbeRef compares two URLs structurally so equivalent parameter
+// expansions (e.g. reordered query params, percent-encoded delimiters like ';' vs '%3B',
+// or an injected initial pagination param like page=1/offset=0) match cleanly.
+func urlsMatchForProbeRef(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) || !strings.EqualFold(ua.Host, ub.Host) {
+		return false
+	}
+	pa, _ := url.PathUnescape(ua.Path)
+	pb, _ := url.PathUnescape(ub.Path)
+	if strings.TrimRight(pa, "/") != strings.TrimRight(pb, "/") {
+		return false
+	}
+	qa, qb := ua.Query(), ub.Query()
+	stripDefaultPage := func(q url.Values) url.Values {
+		out := make(url.Values, len(q))
+		for k, vals := range q {
+			lk := strings.ToLower(k)
+			if (lk == "page" && len(vals) == 1 && (vals[0] == "0" || vals[0] == "1")) ||
+				(lk == "offset" && len(vals) == 1 && vals[0] == "0") {
+				continue
+			}
+			out[k] = vals
+		}
+		return out
+	}
+	if qa.Encode() == qb.Encode() {
+		return true
+	}
+	return stripDefaultPage(qa).Encode() == stripDefaultPage(qb).Encode()
 }
 
 // DraftForReference derives a direct API draft from the exact probe response.
@@ -173,17 +236,123 @@ func shouldEscalateProbeToBrowser(err error, req ProbeRequest, client *fetchgov.
 	if err == nil || req.UseBrowser == "never" || req.AuthProfile != "" || !client.HasIsolatedBrowser() {
 		return false
 	}
-	var ge *fetchgov.GovernanceError
-	if errors.As(err, &ge) {
-		switch ge.Code {
-		case fetchgov.ErrCodeAuthRequired, fetchgov.ErrCodeChallengeBlocked:
-			return true
-		case fetchgov.ErrCodeCircuitOpen:
-			return ge.StatusCode == http.StatusForbidden
+	return fetchgov.IsPlainHTTPBlockError(err)
+}
+
+func (p *Prober) probeViaBrowser(ctx context.Context, req ProbeRequest, res ProbeResult, warning string) (ProbeResult, error) {
+	waitMS := 1500
+	if req.DetectAPI {
+		waitMS = 2500
+	}
+	renderRes, rerr := p.client.Render(ctx, fetchgov.RenderRequest{URL: req.URL, WaitMS: waitMS})
+	if rerr != nil {
+		return res, rerr
+	}
+	res.Status = http.StatusOK
+	res.ContentType = "text/html; charset=utf-8"
+	res.FinalURL = renderRes.FinalURL
+	if res.FinalURL == "" {
+		res.FinalURL = req.URL
+	}
+	if warning != "" {
+		res.Warnings = append(res.Warnings, warning)
+	}
+	if rawJSON, isJSON := UnwrapBrowserJSON(renderRes.HTML); isJSON {
+		if sum, jErr := SummarizeJSON([]byte(rawJSON)); jErr == nil {
+			res.Kind = "json_api"
+			res.ContentType = "application/json"
+			res.JSONSummary = sum
+			res.RecommendedExecutor = "http_api"
+			res.DraftAPISpec = buildDraftSpec(res.FinalURL, sum)
+			res.CandidateAPIs = append(res.CandidateAPIs, CandidateAPI{
+				Source:         "direct_endpoint",
+				Method:         http.MethodGet,
+				URL:            res.FinalURL,
+				Status:         http.StatusOK,
+				ContentType:    "application/json",
+				ItemsPath:      sum.ItemsPath,
+				ItemCount:      sum.ItemCount,
+				TotalFields:    sum.TotalFields,
+				PaginationHint: sum.PaginationHint,
+				SampleFields:   sum.Fields,
+				SampleRow:      sum.SampleRow,
+			})
+			res.ProbeRef = p.rememberRecent(req.AuthProfile, acquisition.Response{
+				Body: rawJSON,
+				Receipt: acquisition.Receipt{
+					URL: res.FinalURL, RequestedURL: req.URL, Status: http.StatusOK,
+					Headers: map[string]string{"content-type": "application/json"},
+				},
+			}, req.Reference, req.URL, res.FinalURL)
+			return res, nil
 		}
 	}
-	return false
+	gated := false
+	if renderRes.HTML != "" {
+		if gateReason, isGated := fetchgov.DetectAccessGate(req.URL, res.FinalURL, "text/html", renderRes.HTML); isGated {
+			gated = true
+			res.Warnings = append(res.Warnings, "access gate detected after browser render: "+gateReason)
+		}
+		if embedded := ExtractEmbeddedJSON(renderRes.HTML, res.FinalURL); len(embedded) > 0 {
+			res.CandidateAPIs = append(res.CandidateAPIs, embedded...)
+		}
+		selectors, spaShell := ExtractDOMSummary(renderRes.HTML)
+		res.DOMSelectors = selectors
+		if req.Reference {
+			res.SiteLinks = discoverSiteLinks(renderRes.HTML, res.FinalURL, req.LinkQuery)
+		}
+		if !gated && len(renderRes.NetworkAPIs) == 0 {
+			if spaShell {
+				res.Kind = "html_spa_candidate"
+			} else {
+				res.Kind = "html_static"
+			}
+			res.RecommendedExecutor = "lua_sandbox"
+			res.LuaSandboxContract = CompactLuaContract
+		}
+	}
+	for _, capAPI := range renderRes.NetworkAPIs {
+		res.NetworkCaptures = append(res.NetworkCaptures, capAPI)
+		itemsPath, itemCount := parseCapturedArrayHint(capAPI.ResponseSchema)
+		res.CandidateAPIs = append(res.CandidateAPIs, CandidateAPI{
+			Source:         "xhr_network",
+			Method:         capAPI.Method,
+			URL:            capAPI.URL,
+			Status:         capAPI.Status,
+			ContentType:    capAPI.ContentType,
+			ItemsPath:      itemsPath,
+			ItemCount:      itemCount,
+			RequestHeaders: capAPI.RequestHeaders,
+			RequestBody:    capAPI.RequestBody,
+			SampleFields:   capAPI.ResponseSchema,
+			SampleRow:      capAPI.SampleRow,
+		})
+	}
+	if gated && len(res.NetworkCaptures) == 0 {
+		res.Kind = "blocked"
+		return res, nil
+	}
+	if len(res.NetworkCaptures) > 0 {
+		res.Kind = "json_api"
+		res.RecommendedExecutor = "http_api"
+		bestCap := selectBestNetworkCapture(res.NetworkCaptures)
+		itemsPath, _ := parseCapturedArrayHint(bestCap.ResponseSchema)
+		res.DraftAPISpec = &DraftAPISpec{
+			URLTemplate:  bestCap.URL,
+			Method:       bestCap.Method,
+			Headers:      bestCap.RequestHeaders,
+			BodyTemplate: bestCap.RequestBody,
+			ItemsPath:    itemsPath,
+			Pagination:   "none",
+		}
+	} else if res.Kind == "" {
+		res.Kind = "html_static"
+		res.RecommendedExecutor = "lua_sandbox"
+		res.LuaSandboxContract = CompactLuaContract
+	}
+	return res, nil
 }
+
 func (p *Prober) Probe(ctx context.Context, req ProbeRequest) (ProbeResult, error) {
 	if req.UseBrowser == "" {
 		req.UseBrowser = "auto"
@@ -197,6 +366,21 @@ func (p *Prober) Probe(ctx context.Context, req ProbeRequest) (ProbeResult, erro
 	res := ProbeResult{
 		URL:           req.URL,
 		RobotsAllowed: true,
+	}
+
+	// When the caller explicitly requests use_browser="always", go straight to the
+	// isolated browser without hitting the plain-HTTP circuit breaker first.
+	if req.UseBrowser == "always" && req.AuthProfile == "" && p.client.HasIsolatedBrowser() {
+		browserRes, berr := p.probeViaBrowser(ctx, req, res, "")
+		if berr != nil {
+			var ge *fetchgov.GovernanceError
+			if errors.As(berr, &ge) && ge.Code == fetchgov.ErrCodeRobotsDisallowed {
+				browserRes.RobotsAllowed = false
+				browserRes.Kind = "blocked"
+			}
+			return browserRes, berr
+		}
+		return browserRes, nil
 	}
 
 	resp, err := p.client.Fetch(ctx, fetchgov.FetchRequest{
@@ -226,81 +410,8 @@ func (p *Prober) Probe(ctx context.Context, req ProbeRequest) (ProbeResult, erro
 	}
 	if err != nil {
 		if shouldEscalateProbeToBrowser(err, req, p.client) {
-			waitMS := 1500
-			if req.DetectAPI {
-				waitMS = 2500
-			}
-			if renderRes, rerr := p.client.Render(ctx, fetchgov.RenderRequest{URL: req.URL, WaitMS: waitMS}); rerr == nil {
-				res.Status = http.StatusOK
-				res.ContentType = "text/html; charset=utf-8"
-				res.FinalURL = renderRes.FinalURL
-				if res.FinalURL == "" {
-					res.FinalURL = req.URL
-				}
-				res.Warnings = append(res.Warnings, "plain HTTP request was blocked; automatically rendered via isolated browser")
-				gated := false
-				if renderRes.HTML != "" {
-					if gateReason, isGated := fetchgov.DetectAccessGate(req.URL, res.FinalURL, "text/html", renderRes.HTML); isGated {
-						gated = true
-						res.Warnings = append(res.Warnings, "access gate detected after browser render: "+gateReason)
-					}
-					if embedded := ExtractEmbeddedJSON(renderRes.HTML, res.FinalURL); len(embedded) > 0 {
-						res.CandidateAPIs = append(res.CandidateAPIs, embedded...)
-					}
-					selectors, spaShell := ExtractDOMSummary(renderRes.HTML)
-					res.DOMSelectors = selectors
-					if req.Reference {
-						res.SiteLinks = discoverSiteLinks(renderRes.HTML, res.FinalURL, req.LinkQuery)
-					}
-					if !gated && len(renderRes.NetworkAPIs) == 0 {
-						if spaShell {
-							res.Kind = "html_spa_candidate"
-						} else {
-							res.Kind = "html_static"
-						}
-						res.RecommendedExecutor = "lua_sandbox"
-						res.LuaSandboxContract = CompactLuaContract
-					}
-				}
-				for _, capAPI := range renderRes.NetworkAPIs {
-					res.NetworkCaptures = append(res.NetworkCaptures, capAPI)
-					itemsPath, itemCount := parseCapturedArrayHint(capAPI.ResponseSchema)
-					res.CandidateAPIs = append(res.CandidateAPIs, CandidateAPI{
-						Source:         "xhr_network",
-						Method:         capAPI.Method,
-						URL:            capAPI.URL,
-						Status:         capAPI.Status,
-						ContentType:    capAPI.ContentType,
-						ItemsPath:      itemsPath,
-						ItemCount:      itemCount,
-						RequestHeaders: capAPI.RequestHeaders,
-						RequestBody:    capAPI.RequestBody,
-						SampleFields:   capAPI.ResponseSchema,
-						SampleRow:      capAPI.SampleRow,
-					})
-				}
-				if gated && len(res.NetworkCaptures) == 0 {
-					res.Kind = "blocked"
-					return res, nil
-				}
-				if len(res.NetworkCaptures) > 0 {
-					res.Kind = "json_api"
-					res.RecommendedExecutor = "http_api"
-					bestCap := selectBestNetworkCapture(res.NetworkCaptures)
-					itemsPath, _ := parseCapturedArrayHint(bestCap.ResponseSchema)
-					res.DraftAPISpec = &DraftAPISpec{
-						URLTemplate:  bestCap.URL,
-						Method:       bestCap.Method,
-						Headers:      bestCap.RequestHeaders,
-						BodyTemplate: bestCap.RequestBody,
-						ItemsPath:    itemsPath,
-					}
-				} else if res.Kind == "" {
-					res.Kind = "html_static"
-					res.RecommendedExecutor = "lua_sandbox"
-					res.LuaSandboxContract = CompactLuaContract
-				}
-				return res, nil
+			if browserRes, rerr := p.probeViaBrowser(ctx, req, res, "plain HTTP request was blocked; automatically rendered via isolated browser"); rerr == nil {
+				return browserRes, nil
 			}
 		}
 		var ge *fetchgov.GovernanceError
@@ -518,6 +629,30 @@ func selectBestNetworkCapture(captures []acquisition.NetworkAPICapture) acquisit
 	return best
 }
 
+// NormalizeAPIPagination maps human-readable pagination hints (e.g. "meta.next_page",
+// "pagination.next_cursor", "offset") to the strict APISpec.Pagination enum:
+// "none", "page", "offset", or "cursor".
+func NormalizeAPIPagination(hint string) string {
+	lower := strings.ToLower(strings.TrimSpace(hint))
+	if lower == "" || lower == "none" {
+		return "none"
+	}
+	switch lower {
+	case "page", "offset", "cursor":
+		return lower
+	}
+	switch {
+	case strings.Contains(lower, "offset"):
+		return "offset"
+	case strings.Contains(lower, "page"):
+		return "page"
+	case strings.Contains(lower, "cursor"), strings.Contains(lower, "next"), strings.Contains(lower, "has_more"):
+		return "cursor"
+	default:
+		return "none"
+	}
+}
+
 func buildDraftSpec(endpoint string, sum *JSONSummary) *DraftAPISpec {
 	if sum == nil {
 		return nil
@@ -529,15 +664,11 @@ func buildDraftSpec(endpoint string, sum *JSONSummary) *DraftAPISpec {
 		}
 		mapping[field] = "/" + escapePointer(field)
 	}
-	pag := "none"
-	if sum.PaginationHint != "" {
-		pag = sum.PaginationHint
-	}
 	return &DraftAPISpec{
 		URLTemplate:  endpoint,
 		Method:       http.MethodGet,
 		ItemsPath:    sum.ItemsPath,
 		FieldMapping: mapping,
-		Pagination:   pag,
+		Pagination:   NormalizeAPIPagination(sum.PaginationHint),
 	}
 }

@@ -18,12 +18,13 @@ import (
 )
 
 type domainState struct {
-	limiter       *rate.Limiter
-	crawlDelay    time.Duration
-	failures      int
-	openUntil     time.Time // global host circuit (429 / Retry-After / browser block)
-	httpOpenUntil time.Time // plain-HTTP-only circuit (HTTP 403 / non-429 challenge)
-	lastErrorCode string
+	limiter        *rate.Limiter
+	crawlDelay     time.Duration
+	failures       int
+	openUntil      time.Time // global host circuit (429 / Retry-After / browser block)
+	httpOpenUntil  time.Time // plain-HTTP-only circuit (HTTP 403 / non-429 challenge)
+	httpOpenStatus int       // HTTP status that tripped httpOpenUntil (e.g. 403)
+	lastErrorCode  string
 }
 
 // DomainGovernor coordinates per-host token bucket rate limiting and circuit breaking.
@@ -109,6 +110,7 @@ func (g *DomainGovernor) allowAndWait(ctx context.Context, host string, crawlDel
 	st := g.stateLocked(host, crawlDelay)
 	openUntil := st.openUntil
 	httpOpenUntil := st.httpOpenUntil
+	httpOpenStatus := st.httpOpenStatus
 	reason := st.lastErrorCode
 	limiter := st.limiter
 	g.mu.Unlock()
@@ -130,10 +132,14 @@ func (g *DomainGovernor) allowAndWait(ctx context.Context, host string, crawlDel
 		if sec < 1 {
 			sec = 1
 		}
+		if httpOpenStatus == 0 {
+			httpOpenStatus = http.StatusForbidden
+		}
 		return &GovernanceError{
 			Code:          ErrCodeCircuitOpen,
 			Message:       fmt.Sprintf("plain HTTP circuit open for %s after %s; retry with use_browser=\"always\" or wait %ds", host, reason, sec),
 			Host:          host,
+			StatusCode:    httpOpenStatus,
 			RetryAfterSec: sec,
 		}
 	}
@@ -202,6 +208,11 @@ func (g *DomainGovernor) recordBlock(host string, ge *GovernanceError, browserMo
 			st.openUntil = now.Add(wait)
 		} else {
 			st.httpOpenUntil = now.Add(wait)
+			status := ge.StatusCode
+			if status == 0 && (ge.Code == ErrCodeAuthRequired || ge.Code == ErrCodeChallengeBlocked) {
+				status = http.StatusForbidden
+			}
+			st.httpOpenStatus = status
 		}
 	}
 }

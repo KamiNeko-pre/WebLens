@@ -54,10 +54,19 @@ type luaAtomEntry struct {
 // ({id, title, link, published, summary, author, categories}) so Lua connectors
 // never need fragile regexes to extract feeds.
 func FeedParse(L *lua.LState) int {
-	raw := strings.TrimSpace(L.CheckString(1))
+	return (*domCache)(nil).feedParse(L)
+}
+
+func (d *domCache) feedParse(L *lua.LState) int {
+	orig := L.CheckString(1)
+	raw := strings.TrimSpace(orig)
 	if raw == "" {
 		L.Push(L.NewTable())
 		return 1
+	}
+	srcURL := d.sourceURL(orig)
+	if srcURL == "" && raw != orig {
+		srcURL = d.sourceURL(raw)
 	}
 
 	out := L.NewTable()
@@ -90,6 +99,9 @@ func FeedParse(L *lua.LState) int {
 				}
 			}
 			row.RawSetString("categories", cats)
+			if srcURL != "" {
+				row.RawSetString("_evidence_url", lua.LString(srcURL))
+			}
 			out.Append(row)
 		}
 		L.Push(out)
@@ -135,6 +147,9 @@ func FeedParse(L *lua.LState) int {
 				}
 			}
 			row.RawSetString("categories", cats)
+			if srcURL != "" {
+				row.RawSetString("_evidence_url", lua.LString(srcURL))
+			}
 			out.Append(row)
 		}
 		L.Push(out)
@@ -184,6 +199,7 @@ func (d *domCache) htmlSelect(L *lua.LState) int {
 		rules = append(rules, fieldRule{name: string(ks), sel: sel, attr: attr})
 	})
 
+	srcURL := d.sourceURL(rawHTML)
 	out := L.NewTable()
 	doc.Find(itemCSS).Each(func(_ int, item *goquery.Selection) {
 		row := L.NewTable()
@@ -202,6 +218,9 @@ func (d *domCache) htmlSelect(L *lua.LState) int {
 			} else {
 				row.RawSetString(r.name, lua.LString(strings.Join(strings.Fields(target.Text()), " ")))
 			}
+		}
+		if srcURL != "" {
+			row.RawSetString("_evidence_url", lua.LString(srcURL))
 		}
 		out.Append(row)
 	})

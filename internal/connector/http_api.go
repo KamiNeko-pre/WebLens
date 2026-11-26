@@ -165,7 +165,7 @@ func executeHTTPAPIWithFetch(
 			return allRows, allEvidence, fmt.Errorf("http_api invalid JSON from %s: %w", targetURL, err)
 		}
 
-		pageRows, err := extractAPIRows(root, spec, targetURL)
+		pageRows, err := extractAPIRows(root, spec, params, targetURL)
 		if err != nil {
 			return allRows, allEvidence, err
 		}
@@ -327,7 +327,7 @@ func asNonNegativeInt(v any) (int, bool) {
 	return 0, false
 }
 
-func extractAPIRows(root any, spec APISpec, sourceURL string) ([]map[string]any, error) {
+func extractAPIRows(root any, spec APISpec, params map[string]any, sourceURL string) ([]map[string]any, error) {
 	target := root
 	if spec.ItemsPath != "" {
 		var ok bool
@@ -359,6 +359,10 @@ func extractAPIRows(root any, spec APISpec, sourceURL string) ([]map[string]any,
 			}
 		} else {
 			for targetField, ptr := range spec.FieldMapping {
+				if val, ok := evalParamFieldMapping(ptr, params); ok {
+					row[targetField] = val
+					continue
+				}
 				if val, exists := evalJSONPointer(obj, ptr); exists {
 					row[targetField] = val
 				}
@@ -373,6 +377,26 @@ func extractAPIRows(root any, spec APISpec, sourceURL string) ([]map[string]any,
 		out = append(out, row)
 	}
 	return out, nil
+}
+
+// evalParamFieldMapping lets declarative http_api field_mapping inject runtime
+// parameters into every extracted row via "{param}" or "{{param}}" placeholders
+// (preventing cross-parameter entity_keys collisions when the upstream JSON omits
+// the parameter, e.g. package name in URL path).
+func evalParamFieldMapping(ptr string, params map[string]any) (any, bool) {
+	trimmed := strings.TrimSpace(ptr)
+	if len(trimmed) < 3 || !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return nil, false
+	}
+	name := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, "{{"), "}}"))
+	if name == trimmed {
+		name = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	}
+	if name == "" || strings.ContainsAny(name, "/{}") || params == nil {
+		return nil, false
+	}
+	val, ok := params[name]
+	return val, ok
 }
 
 func computeNextCursor(root any, spec APISpec, cur apiCursorState, gotRows int) (apiCursorState, bool) {

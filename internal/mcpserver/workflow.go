@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -89,23 +90,33 @@ func (b ConnectorBackend) Probe(ctx context.Context, in ProbeInput) (ProbeOutput
 	// without repeating identical entries in candidate_apis and network_captures.
 	result.CandidateAPIs = remaining
 	result.NetworkCaptures = nil
+	if err != nil {
+		var tf *ToolFailure
+		if errors.As(err, &tf) && len(tf.RecoverySteps) > 0 {
+			for i, step := range tf.RecoverySteps {
+				tf.RecoverySteps[i] = strings.ReplaceAll(step, "gorelay_probe_source", "gorelay_probe")
+				tf.RecoverySteps[i] = strings.ReplaceAll(tf.RecoverySteps[i], "gorelay_deploy_and_run", "gorelay_deploy")
+			}
+		}
+	}
 	return result, err
 }
 
 type DeployInput struct {
-	SourceID     string             `json:"source_id"`
-	Executor     string             `json:"executor,omitempty"`
-	TargetURL    string             `json:"target_url,omitempty"`
-	ProbeRef     string             `json:"probe_ref,omitempty"`
-	APISpec      *APISpecInput      `json:"api_spec,omitempty"`
-	LuaCode      string             `json:"lua_code,omitempty"`
+	SourceID     string             `json:"source_id" jsonschema:"Unique connector ID, e.g. 'github_releases' or 'macro_indicators'."`
+	Executor     string             `json:"executor,omitempty" jsonschema:"Execution engine: 'http_api' or 'lua_sandbox' (auto-inferred from api_spec/lua_code if omitted)."`
+	Description  string             `json:"description,omitempty" jsonschema:"Short human-readable description of what this connector collects."`
+	TargetURL    string             `json:"target_url,omitempty" jsonschema:"Target URL for lua_sandbox (or concrete probed URL for probe_ref; optional when api_spec.url_template + params expands to the probed URL)."`
+	ProbeRef     string             `json:"probe_ref,omitempty" jsonschema:"Short-lived probe_ref from gorelay_probe to reuse the probed response without re-fetching during dry-run validation."`
+	APISpec      *APISpecInput      `json:"api_spec,omitempty" jsonschema:"Declarative JSON API spec for http_api (mutually exclusive with lua_code)."`
+	LuaCode      string             `json:"lua_code,omitempty" jsonschema:"Sandboxed Lua script for lua_sandbox (mutually exclusive with api_spec). Uses TARGET_URL, PARAMS, http_request, html_select, feed_parse, checkpoint.get/save, and returns 'true, {items=records}'."`
 	InputSchema  map[string]any     `json:"input_schema,omitempty" jsonschema:"Optional JSON Schema object declaring runtime params (e.g. {\"type\":\"object\",\"properties\":{\"owner\":{\"type\":\"string\"}},\"required\":[\"owner\"]})."`
 	OutputSchema *OutputSchemaInput `json:"output_schema,omitempty" jsonschema:"Output schema defining extracted fields and entity_keys. Required unless rollback_to is set."`
-	Params       map[string]any     `json:"params,omitempty"`
-	AuthProfile  string             `json:"auth_profile,omitempty"`
-	DryRun       *bool              `json:"dry_run,omitempty" jsonschema:"Defaults to true. Pass false to commit the validated version."`
-	WaitSeconds  *int               `json:"wait_seconds,omitempty" jsonschema:"Defaults to 8; maximum 60."`
-	RollbackTo   int                `json:"rollback_to,omitempty"`
+	Params       map[string]any     `json:"params,omitempty" jsonschema:"Sample runtime parameters used to validate dry_run and initial publish."`
+	AuthProfile  string             `json:"auth_profile,omitempty" jsonschema:"Optional configured auth_profile name for authenticated targets."`
+	DryRun       *bool              `json:"dry_run,omitempty" jsonschema:"Defaults to true (validates without publishing). Pass false to commit the validated version."`
+	WaitSeconds  *int               `json:"wait_seconds,omitempty" jsonschema:"Max wait time in seconds for initial run (default 8, max 60)."`
+	RollbackTo   int                `json:"rollback_to,omitempty" jsonschema:"Positive version number to restore (requires dry_run=false)."`
 }
 
 func (b ConnectorBackend) Deploy(ctx context.Context, in DeployInput) (ExecutionOutput, error) {
@@ -140,24 +151,31 @@ func (b ConnectorBackend) Deploy(ctx context.Context, in DeployInput) (Execution
 		return ExecutionOutput{}, err
 	}
 	out, err := b.DeployAndRun(ctx, DeployAndRunInput{
-		SourceID: in.SourceID, Executor: in.Executor, TargetURL: in.TargetURL, SpecOrCode: in.LuaCode,
+		SourceID: in.SourceID, Executor: in.Executor, Description: in.Description, TargetURL: in.TargetURL, SpecOrCode: in.LuaCode,
 		APISpec: in.APISpec, InputSchema: in.InputSchema, OutputSchema: in.OutputSchema, Params: in.Params,
 		AuthProfile: in.AuthProfile, DryRun: dryRun, UseTrial: true, ProbeRef: in.ProbeRef,
 		WaitMS: wait, RollbackTo: in.RollbackTo,
 	})
-	if err == nil && !out.Terminal {
+	if err != nil {
+		var tf *ToolFailure
+		if errors.As(err, &tf) {
+			tf.RecoverySteps = defaultRecovery["gorelay_deploy"]
+		}
+		return out, err
+	}
+	if !out.Terminal {
 		out.Status = string(taskmodel.StatusRunning)
 	}
-	return out, err
+	return out, nil
 }
 
 type StatusInput struct {
-	Domain      string `json:"domain,omitempty"`
-	Keyword     string `json:"keyword,omitempty"`
-	SourceID    string `json:"source_id,omitempty"`
-	JobID       uint64 `json:"job_id,omitempty"`
-	Cursor      string `json:"cursor,omitempty"`
-	WaitSeconds *int   `json:"wait_seconds,omitempty" jsonschema:"Job poll wait from 0 to 15 seconds."`
+	Domain      string `json:"domain,omitempty" jsonschema:"Filter connectors by exact hostname, e.g. api.github.com."`
+	Keyword     string `json:"keyword,omitempty" jsonschema:"Substring filter across source_id, description, and url_pattern."`
+	SourceID    string `json:"source_id,omitempty" jsonschema:"Inspect a specific connector by source_id."`
+	JobID       uint64 `json:"job_id,omitempty" jsonschema:"Poll the status of a specific job_id."`
+	Cursor      string `json:"cursor,omitempty" jsonschema:"Pagination cursor from a previous connector list response."`
+	WaitSeconds *int   `json:"wait_seconds,omitempty" jsonschema:"Job poll wait from 0 to 15 seconds (only with job_id)."`
 }
 
 type StatusOutput struct {
@@ -193,7 +211,7 @@ type RunSourceInput struct {
 	Limit             int                    `json:"limit,omitempty" jsonschema:"Max rows or groups to return."`
 	MaxFieldChars     int                    `json:"max_field_chars,omitempty" jsonschema:"Maximum characters per returned string. Defaults to 240; maximum 2048. Set this when a needed value is truncated."`
 	Cursor            string                 `json:"cursor,omitempty" jsonschema:"Pagination cursor from next_cursor (valid only with the same job_id and view parameters)."`
-	ExportFormat      string                 `json:"export_format,omitempty"`
+	ExportFormat      string                 `json:"export_format,omitempty" jsonschema:"Output format: 'json' (default), 'markdown' (inline table), or 'csv' (returns signed download export_url + preview)."`
 	IncludeProvenance bool                   `json:"include_provenance,omitempty" jsonschema:"When true on non-grouped views, includes _capture_ref and _source_url columns in CSV, JSON, and Markdown outputs."`
 	WaitSeconds       *int                   `json:"wait_seconds,omitempty" jsonschema:"Defaults to 8; maximum 60."`
 	Refresh           bool                   `json:"refresh,omitempty" jsonschema:"Bypass freshness cache and trigger a fresh fetch (only with source_id)."`
@@ -273,9 +291,29 @@ func (b ConnectorBackend) RunSource(ctx context.Context, in RunSourceInput) (Run
 	if progress.Status != taskmodel.StatusSucceeded {
 		return out, nil
 	}
-	view, err := b.Service.ProjectJobView(ctx, progress, query)
+	viewKey := contract.HashJSON([]any{progress.JobID, string(rawQuery), in.ExportFormat})
+	offset := 0
+	if in.Cursor != "" {
+		var key, pos string
+		key, pos, _ = strings.Cut(in.Cursor, ".")
+		offset, err = strconv.Atoi(pos)
+		if key != viewKey || err != nil || offset < 0 {
+			return RunSourceOutput{}, invalidArgs("cursor does not match this job and view")
+		}
+	}
+	pageSize := pipeline.DefaultMCPPageSize
+	if in.Limit > 0 && in.Limit < pageSize {
+		pageSize = in.Limit
+	}
+	viewQuery := query
+	if in.ExportFormat != "csv" && strings.TrimSpace(query.GroupBy) == "" && in.Limit > 0 {
+		// Fetch one row beyond the requested page so next_cursor accurately indicates more pages,
+		// while preserving canShortCircuit for >5000-row tables when order_by is omitted.
+		viewQuery.Limit = offset + pageSize + 1
+	}
+	view, err := b.Service.ProjectJobView(ctx, progress, viewQuery)
 	if err != nil {
-		return out, err
+		return RunSourceOutput{}, err
 	}
 	out.Columns, out.CaptureRefs = view.Columns, view.CaptureRefs
 	out.TotalMatched = view.Matched
@@ -287,20 +325,10 @@ func (b ConnectorBackend) RunSource(ctx context.Context, in RunSourceInput) (Run
 		out.Preview = view.Preview(0, min(5, len(view.Rows)), in.MaxFieldChars)
 		return out, nil
 	}
-	viewKey := contract.HashJSON([]any{progress.JobID, string(rawQuery), in.ExportFormat})
-	offset := 0
-	if in.Cursor != "" {
-		var key, pos string
-		key, pos, _ = strings.Cut(in.Cursor, ".")
-		offset, err = strconv.Atoi(pos)
-		if key != viewKey || err != nil || offset < 0 {
-			return out, invalidArgs("cursor does not match this job and view")
-		}
-	}
 	if offset > len(view.Rows) {
-		return out, invalidArgs("cursor is outside this view")
+		return RunSourceOutput{}, invalidArgs("cursor is outside this view")
 	}
-	rows := view.Preview(offset, min(len(view.Rows), offset+pipeline.DefaultMCPPageSize), in.MaxFieldChars)
+	rows := view.Preview(offset, min(len(view.Rows), offset+pageSize), in.MaxFieldChars)
 	used := 0
 	for i, row := range rows {
 		encoded, _ := json.Marshal(row)

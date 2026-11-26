@@ -101,19 +101,25 @@ func (s *Store) ProjectJobView(ctx context.Context, sourceID string, jobID uint6
 
 	canShortCircuit := strings.TrimSpace(query.OrderBy) == "" && query.Limit > 0
 	batchSize := 1000
-	if canShortCircuit && len(query.Where) == 0 && query.Limit < 500 {
-		batchSize = max(query.Limit*2, 100)
-	}
 	var matched []decodedRecord
+	totalMatched := 0
 	_, hasMore, _, notice, unavailable, err := s.streamScopedRecords(ctx, sourceID, jobID, 0, batchSize, maxStreamingViewRows, func(batch []SourceRecord) (bool, error) {
+		if canShortCircuit && len(query.Where) == 0 && len(matched) >= query.Limit {
+			totalMatched += len(batch)
+			return false, nil
+		}
 		for _, r := range batch {
+			if canShortCircuit && len(query.Where) == 0 && len(matched) >= query.Limit {
+				totalMatched++
+				continue
+			}
 			obj := decodePayloadMap(r.PayloadJSON)
 			if !matchAllConditions(obj, query.Where, compiled) {
 				continue
 			}
-			matched = append(matched, decodedRecord{row: r, obj: obj})
-			if canShortCircuit && len(matched) >= query.Limit {
-				return true, nil
+			totalMatched++
+			if !canShortCircuit || len(matched) < query.Limit {
+				matched = append(matched, decodedRecord{row: r, obj: obj})
 			}
 		}
 		return false, nil
@@ -127,9 +133,16 @@ func (s *Store) ProjectJobView(ctx context.Context, sourceID string, jobID uint6
 	if hasMore && !canShortCircuit {
 		return JobView{}, fmt.Errorf("job exceeds the %d-row view bound; pass limit without order_by, narrow with filter, or download via /export?after_id=", maxStreamingViewRows)
 	}
+	if hasMore && canShortCircuit && len(query.Where) == 0 {
+		if scope, scopeErr := s.scopedRecordsQuery(ctx, sourceID, jobID); scopeErr == nil && !scope.Unreconstruct {
+			var exactTotal int64
+			if countErr := scope.Query.Count(&exactTotal).Error; countErr == nil && int(exactTotal) > totalMatched {
+				totalMatched = int(exactTotal)
+			}
+		}
+	}
 
 	sortRecordQuery(matched, &query)
-	totalMatched := len(matched)
 	if query.Limit > 0 {
 		matched = matched[:min(len(matched), query.Limit)]
 	}

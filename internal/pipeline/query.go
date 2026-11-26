@@ -160,8 +160,13 @@ func (q *RecordQuery) Validate() error {
 			op = "eq"
 		}
 		switch op {
-		case "eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "prefix", "suffix", "exists", "is_null":
+		case "eq", "ne", "gt", "gte", "lt", "lte", "contains", "icontains", "prefix", "suffix":
 			c.Op = op
+		case "exists", "is_null":
+			c.Op = op
+			if _, err := parseUnaryBoolFilterValue(op, c.Value); err != nil {
+				return fmt.Errorf("query.where[%d]: %w", i, err)
+			}
 		case "regex":
 			c.Op = op
 			if _, err := regexp.Compile(stringifyValue(c.Value)); err != nil {
@@ -919,6 +924,24 @@ func decodePayloadMap(raw string) map[string]any {
 	return obj
 }
 
+func parseUnaryBoolFilterValue(op string, val any) (bool, error) {
+	if val == nil {
+		return true, nil
+	}
+	switch v := val.(type) {
+	case bool:
+		return v, nil
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "", "true":
+			return true, nil
+		case "false":
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("op %q expects a boolean value (true/false) or omitted", op)
+}
+
 func isFieldEmptyValue(val any, exists bool) bool {
 	if !exists || val == nil {
 		return true
@@ -933,13 +956,21 @@ func matchAllConditions(obj map[string]any, conds []FilterCondition, compiled ma
 	for i, c := range conds {
 		val, exists := obj[c.Field]
 		if c.Op == "exists" {
-			if isFieldEmptyValue(val, exists) {
+			wantPresent, err := parseUnaryBoolFilterValue("exists", c.Value)
+			if err != nil {
+				return false
+			}
+			if wantPresent == isFieldEmptyValue(val, exists) {
 				return false
 			}
 			continue
 		}
 		if c.Op == "is_null" {
-			if !isFieldEmptyValue(val, exists) {
+			wantNull, err := parseUnaryBoolFilterValue("is_null", c.Value)
+			if err != nil {
+				return false
+			}
+			if wantNull != isFieldEmptyValue(val, exists) {
 				return false
 			}
 			continue

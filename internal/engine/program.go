@@ -189,7 +189,7 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 		"html_find_all_html": dom.htmlFindAllHTML,
 		"html_attr_all":      dom.htmlAttrAll,
 		"html_select":        dom.htmlSelect,
-		"feed_parse":         FeedParse,
+		"feed_parse":         dom.feedParse,
 		"source_text":        sourceText,
 		"clean_text":         cleanText,
 		"json_decode":        JSONDecode,
@@ -234,9 +234,20 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 		}
 		return table
 	}
+	lastFetchedURL := ""
+	recordURL := func(r acquisition.Response) string {
+		if u := strings.TrimSpace(r.Receipt.URL); u != "" {
+			return u
+		}
+		return strings.TrimSpace(r.Receipt.RequestedURL)
+	}
 	if in.SavedResponse != nil {
 		result.SourceEvidence = append(result.SourceEvidence, *in.SavedResponse)
-		dom.observeSource(in.SavedResponse.Body)
+		u := recordURL(*in.SavedResponse)
+		if u != "" {
+			lastFetchedURL = u
+		}
+		dom.observeSourceURL(in.SavedResponse.Body, u)
 		L.SetGlobal("SOURCE_RESPONSE", responseTable(*in.SavedResponse, len(result.SourceEvidence), nil))
 	}
 	execHTTP := func(opts acquisition.RequestOptions, strictStatus bool) (acquisition.Response, error) {
@@ -255,11 +266,22 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 			if strings.EqualFold(opts.Method, http.MethodGet) || strings.EqualFold(opts.Method, http.MethodPost) {
 				result.SourceEvidence = append(result.SourceEvidence, response)
 				if response.Receipt.Status >= 200 && response.Receipt.Status < 300 {
-					dom.observeSource(response.Body)
+					u := recordURL(response)
+					if u == "" {
+						u = strings.TrimSpace(opts.URL)
+					}
+					if u != "" {
+						lastFetchedURL = u
+					}
+					dom.observeSourceURL(response.Body, u)
 				}
 			}
 		} else if response.Body != "" && (strings.EqualFold(opts.Method, http.MethodGet) || strings.EqualFold(opts.Method, http.MethodPost)) {
-			dom.observeSource(response.Body)
+			u := strings.TrimSpace(opts.URL)
+			if u != "" {
+				lastFetchedURL = u
+			}
+			dom.observeSourceURL(response.Body, u)
 		}
 		if strictStatus && response.Receipt.Status != 0 && (response.Receipt.Status < 200 || response.Receipt.Status >= 300) {
 			statusErr := fmt.Errorf("source HTTP status %d", response.Receipt.Status)
@@ -340,7 +362,11 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 			result.SourceEvidence = append(result.SourceEvidence, response)
 		}
 		if response.Body != "" {
-			dom.observeSource(response.Body)
+			u := recordURL(response)
+			if u != "" {
+				lastFetchedURL = u
+			}
+			dom.observeSourceURL(response.Body, u)
 		}
 		L.Push(lua.LString(response.Body))
 		return 1
@@ -428,6 +454,13 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 				if !ok {
 					L.RaiseError("checkpoint.save record %d must be an object", idx+1)
 					return 0
+				}
+				if lastFetchedURL != "" {
+					if ev, _ := row["_evidence_url"].(string); strings.TrimSpace(ev) == "" {
+						if src, _ := row["source_url"].(string); strings.TrimSpace(src) == "" {
+							row["_evidence_url"] = lastFetchedURL
+						}
+					}
 				}
 				rows = append(rows, row)
 			}

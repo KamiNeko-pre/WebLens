@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -599,9 +600,28 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 	if !reuse {
 		var seed *acquisition.Response
 		if in.ProbeRef != "" {
-			cached, ok := s.Prober.LookupReference(in.ProbeRef, targetURL, in.AuthProfile)
+			var probeCandidates []string
+			if strings.TrimSpace(targetURL) != "" {
+				probeCandidates = append(probeCandidates, targetURL)
+			}
+			if in.Executor == ExecutorHTTPAPI {
+				startPage := 1
+				if spec.StartPage != nil && *spec.StartPage >= 0 {
+					startPage = *spec.StartPage
+				}
+				if expanded, expErr := buildAPIURL(spec, in.Params, apiCursorState{Page: startPage}); expErr == nil && expanded != "" {
+					probeCandidates = append(probeCandidates, expanded)
+				}
+				if rawExpanded := expandTemplate(spec.URLTemplate, in.Params, apiCursorState{Page: startPage}, spec.Pagination, true); rawExpanded != "" && len(findUnresolvedPlaceholders(rawExpanded)) == 0 {
+					probeCandidates = append(probeCandidates, rawExpanded)
+				}
+			}
+			cached, probedURL, ok := s.Prober.LookupReferenceAny(in.ProbeRef, in.AuthProfile, probeCandidates...)
 			if !ok {
-				return ExecutionResponse{}, fmt.Errorf("probe_ref expired or does not match target_url and auth_profile")
+				if probedURL != "" {
+					return ExecutionResponse{}, fmt.Errorf("probe_ref target_url mismatch: probed %q does not match deploy target %q (pass matching target_url/params or omit probe_ref)", probedURL, targetURL)
+				}
+				return ExecutionResponse{}, fmt.Errorf("probe_ref expired or does not match auth_profile (re-run gorelay_probe or omit probe_ref)")
 			}
 			seed = &cached
 		}
@@ -812,8 +832,9 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 			return err
 		}
 		redundantBlobKeys = append(redundantBlobKeys, ingestRes.RedundantBlobKeys...)
+		jobRowCount := effectiveJobRows(ingestRes)
 		if err := tx.Model(&taskmodel.CrawlTask{}).Where("id = ?", taskRow.ID).
-			Update("records_saved", ingestRes.SavedRows).Error; err != nil {
+			Update("records_saved", jobRowCount).Error; err != nil {
 			return err
 		}
 
@@ -824,7 +845,7 @@ func (s *Service) DeployAndRun(ctx context.Context, in DeployAndRunInput, baseUR
 				HitType:   hitType,
 				Executor:  in.Executor,
 				LatencyMS: trial.LatencyMS,
-				SavedRows: ingestRes.SavedRows,
+				SavedRows: jobRowCount,
 			}).Error
 		}
 
@@ -1226,6 +1247,51 @@ func (s *Service) sharedTaskTerminalChan(taskID uint64) <-chan struct{} {
 	return w.done
 }
 
+func effectiveJobRows(res pipeline.IngestResult) int {
+	if res.MatchedRows > 0 {
+		return res.MatchedRows
+	}
+	return res.SavedRows
+}
+
+func (s *Service) mergeDeclaredReceiptFields(ctx context.Context, sourceID string, jobID uint64, page *pipeline.DeliveredPage) {
+	if page == nil || strings.TrimSpace(sourceID) == "" {
+		return
+	}
+	var version int
+	if jobID > 0 {
+		var taskRow taskmodel.CrawlTask
+		if err := s.DB.WithContext(ctx).Select("connector_version").First(&taskRow, jobID).Error; err == nil {
+			version = taskRow.ConnectorVersion
+		}
+	}
+	var ver ConnectorVersion
+	q := s.DB.WithContext(ctx).Select("output_schema").Where("source_id = ?", sourceID)
+	if version > 0 {
+		q = q.Where("version = ?", version)
+	} else {
+		q = q.Order("version DESC")
+	}
+	if err := q.First(&ver).Error; err != nil || strings.TrimSpace(ver.OutputSchema) == "" {
+		return
+	}
+	_, schema, err := contract.NormalizeOutputSchema([]byte(ver.OutputSchema))
+	if err != nil || len(schema.Fields) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(page.Fields)+len(schema.Fields))
+	for _, f := range page.Fields {
+		seen[f] = true
+	}
+	for _, f := range schema.Fields {
+		if f.Name != "" && !seen[f.Name] {
+			seen[f.Name] = true
+			page.Fields = append(page.Fields, f.Name)
+		}
+	}
+	sort.Strings(page.Fields)
+}
+
 func (s *Service) deliverStoredView(ctx context.Context, sourceID string, jobID uint64, cursor, baseURL string, query *pipeline.RecordQuery, queries map[string]*pipeline.RecordQuery, rawPage bool) (pipeline.DeliveredPage, error) {
 	return s.deliverStoredViewStamped(ctx, sourceID, jobID, "", cursor, baseURL, query, queries, rawPage)
 }
@@ -1244,6 +1310,9 @@ func (s *Service) deliverStoredViewStamped(ctx context.Context, sourceID string,
 		page, err = s.Pipeline.DeliverRecordsPage(ctx, sourceID, jobID, cursor, pipeline.DefaultMCPResponseMaxBytes, pipeline.DefaultMCPPageSize, baseURL)
 	default:
 		page, err = s.Pipeline.DeliverReceipt(ctx, sourceID, jobID, baseURL)
+		if err == nil {
+			s.mergeDeclaredReceiptFields(ctx, sourceID, jobID, &page)
+		}
 	}
 	if err == nil {
 		// Parent ExecutionResponse already carries top-level source_id and job_id.
@@ -1598,7 +1667,7 @@ func (s *Service) commitBatchCAS(
 			return err
 		}
 		redundantBlobKeys = append(redundantBlobKeys, ingestRes.RedundantBlobKeys...)
-		changed := ingestRes.SavedRows
+		changed := effectiveJobRows(ingestRes)
 		*totalSaved += changed
 		return repository.UpdateCrawlTaskCheckpointCAS(ctx, tx, t.ID, t.RunToken, cpJSON, changed)
 	})

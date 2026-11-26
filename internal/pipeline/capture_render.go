@@ -19,6 +19,9 @@ func RenderCaptureBody(body string, event CaptureEvent) (string, string) {
 	if json.Valid([]byte(body)) {
 		return body, "json"
 	}
+	if rawJSON, ok := probe.UnwrapBrowserJSON(body); ok {
+		return rawJSON, "json"
+	}
 	if md, ok := renderFeedMarkdown(body, event); ok {
 		return md, "markdown"
 	}
@@ -30,55 +33,35 @@ func RenderCaptureBody(body string, event CaptureEvent) (string, string) {
 		return SanitizeText(body), "text"
 	}
 	doc.Find("script, style, iframe, object, embed, noscript, nav, aside, footer, [hidden], [aria-hidden=true], [role=navigation], #toc, .toc").Remove()
+
+	baseURL := resolveBaseURL(event)
+	var headerPrefix string
 	root := doc.Find("main, [role=main]").First()
 	if root.Length() == 0 {
 		root = doc.Find("article").First()
 	}
-	if root.Length() == 0 {
+	if root.Length() > 0 {
+		// Preserve spec/document metadata header (e.g. W3C/WHATWG <div class="head">) when <main> excludes it.
+		if hdr := doc.Find("body > div.head, body > header").First(); hdr.Length() > 0 && hdr.Find("h1").Length() > 0 && root.Find("h1").Length() == 0 {
+			hdrClone := hdr.Clone()
+			hdrClone.Find("nav, [role=navigation]").Remove()
+			if hmd := renderHTMLBlocks(hdrClone, baseURL); hmd != "" && len(hmd) <= 2048 {
+				headerPrefix = hmd
+			}
+		}
+	} else {
 		root = doc.Find("body")
 	}
 
-	baseURL := resolveBaseURL(event)
-	// Preserve meaningful links as Markdown [label](abs_url) before flattening text.
-	root.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
-		href, _ := a.Attr("href")
-		abs := resolveHTTPURL(baseURL, href)
-		if abs == "" {
-			return
-		}
-		label := cleanInlineLinkText(a.Text())
-		if label == "" || label == abs {
-			return
-		}
-		if a.Find("h1, h2, h3, h4, h5, h6, p, div, article, section, ul, ol, li, table").Length() == 0 {
-			a.SetText("[" + label + "](" + abs + ")")
-			return
-		}
-		// Block-wrapping link card: preserve block structure and append a clean link reference.
-		short := label
-		if utf8.RuneCountInString(short) > 80 {
-			runes := []rune(short)
-			short = string(runes[:80])
-		}
-		a.AppendHtml("\n[" + escapeHTMLText(short) + "](" + escapeHTMLText(abs) + ")\n")
-	})
-
-	root.Find("br").ReplaceWithHtml("\n")
-	root.Find("h1, h2, h3, h4, h5, h6").Each(func(_ int, h *goquery.Selection) {
-		level := int(goquery.NodeName(h)[1] - '0')
-		h.PrependHtml("\n\n" + strings.Repeat("#", level) + " ")
-		h.AppendHtml("\n\n")
-	})
-	root.Find("li").PrependHtml("\n- ")
-	root.Find("td, th").AppendHtml(" | ")
-	root.Find("address, blockquote, div, p, pre, section, article, tr, ul, ol").AppendHtml("\n\n")
-	var lines []string
-	for line := range strings.SplitSeq(root.Text(), "\n") {
-		if line = strings.Join(strings.Fields(line), " "); line != "" {
-			lines = append(lines, line)
+	rendered := renderHTMLBlocks(root, baseURL)
+	if headerPrefix != "" {
+		if rendered != "" {
+			rendered = headerPrefix + "\n\n" + rendered
+		} else {
+			rendered = headerPrefix
 		}
 	}
-	if len(lines) == 0 {
+	if rendered == "" {
 		if candidates := probe.ExtractEmbeddedJSON(body, event.FinalURL); len(candidates) > 0 {
 			var withRows []probe.CandidateAPI
 			for _, cand := range candidates {
@@ -94,7 +77,87 @@ func RenderCaptureBody(body string, event CaptureEvent) (string, string) {
 			}
 		}
 	}
-	return strings.Join(lines, "\n\n"), "markdown"
+	return rendered, "markdown"
+}
+
+func renderHTMLBlocks(root *goquery.Selection, baseURL *url.URL) string {
+	const blockBreak = "\x1e"
+	const lineBreak = "\x1f"
+
+	// Preserve code block internal newlines before collapsing HTML source wraps.
+	root.Find("pre").Each(func(_ int, pre *goquery.Selection) {
+		raw := strings.ReplaceAll(strings.ReplaceAll(pre.Text(), "\r\n", "\n"), "\r", "\n")
+		pre.SetText(blockBreak + strings.ReplaceAll(raw, "\n", lineBreak) + blockBreak)
+	})
+
+	// Preserve inline exponents/subscripts so e.g. 2<sup>62</sup>-4 renders as 2^62-4 instead of 262-4.
+	root.Find("sup").Each(func(_ int, s *goquery.Selection) {
+		t := strings.Join(strings.Fields(s.Text()), " ")
+		if t != "" && !strings.HasPrefix(t, "^") {
+			s.SetText("^" + t)
+		}
+	})
+	root.Find("sub").Each(func(_ int, s *goquery.Selection) {
+		t := strings.Join(strings.Fields(s.Text()), " ")
+		if t != "" && !strings.HasPrefix(t, "_") {
+			s.SetText("_" + t)
+		}
+	})
+
+	// Preserve meaningful links as Markdown [label](abs_url) before flattening text.
+	root.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
+		href, _ := a.Attr("href")
+		abs := resolveHTTPURL(baseURL, href)
+		if abs == "" {
+			return
+		}
+		label := cleanInlineLinkText(a.Text())
+		if label == "" || label == abs {
+			return
+		}
+		if a.Find("h1, h2, h3, h4, h5, h6, p, div, article, section, ul, ol, li, table").Length() == 0 {
+			a.SetText("[" + label + "](" + abs + ")")
+			return
+		}
+		short := label
+		if utf8.RuneCountInString(short) > 80 {
+			runes := []rune(short)
+			short = string(runes[:80])
+		}
+		a.AppendHtml(lineBreak + "[" + escapeHTMLText(short) + "](" + escapeHTMLText(abs) + ")" + lineBreak)
+	})
+
+	root.Find("br").ReplaceWithHtml(lineBreak)
+	root.Find("h1, h2, h3, h4, h5, h6").Each(func(_ int, h *goquery.Selection) {
+		level := int(goquery.NodeName(h)[1] - '0')
+		h.PrependHtml(blockBreak + strings.Repeat("#", level) + " ")
+		h.AppendHtml(blockBreak)
+	})
+	root.Find("li").PrependHtml(lineBreak + "- ")
+	root.Find("td, th").AppendHtml(" | ")
+	root.Find("tr").PrependHtml(lineBreak)
+	root.Find("tr").AppendHtml(lineBreak)
+	root.Find("address, blockquote, div, p, section, article, ul, ol, dl, dt, dd, table").PrependHtml(blockBreak)
+	root.Find("address, blockquote, div, p, section, article, ul, ol, dl, dt, dd, table").AppendHtml(blockBreak)
+
+	// Collapse raw HTML source line wraps into spaces (HTML whitespace semantics),
+	// splitting ONLY on explicit semantic blockBreak / lineBreak sentinels.
+	collapsed := strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(root.Text())
+	var blocks []string
+	for rawBlock := range strings.SplitSeq(collapsed, blockBreak) {
+		var lines []string
+		for rawLine := range strings.SplitSeq(rawBlock, lineBreak) {
+			line := strings.Join(strings.Fields(rawLine), " ")
+			line = strings.TrimSpace(strings.TrimSuffix(line, "|"))
+			if line != "" {
+				lines = append(lines, line)
+			}
+		}
+		if len(lines) > 0 {
+			blocks = append(blocks, strings.Join(lines, "\n"))
+		}
+	}
+	return strings.Join(blocks, "\n\n")
 }
 
 func resolveBaseURL(event CaptureEvent) *url.URL {

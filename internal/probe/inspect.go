@@ -131,6 +131,43 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
+// UnwrapBrowserJSON extracts raw JSON when a headless browser renders an
+// application/json endpoint inside a minimal <html><body><pre>{...}</pre></body></html> shell.
+func UnwrapBrowserJSON(rawHTML string) (string, bool) {
+	trimmed := strings.TrimSpace(rawHTML)
+	if trimmed == "" {
+		return "", false
+	}
+	if json.Valid([]byte(trimmed)) {
+		return trimmed, true
+	}
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(trimmed))
+	if err != nil {
+		return "", false
+	}
+	body := doc.Find("body")
+	if body.Length() != 1 {
+		return "", false
+	}
+	pres := body.Find("pre")
+	if pres.Length() != 1 {
+		return "", false
+	}
+	bodyClone := body.Clone()
+	bodyClone.Find("pre, script, style, div.json-formatter-container").Remove()
+	if strings.TrimSpace(bodyClone.Text()) != "" {
+		return "", false
+	}
+	candidate := strings.TrimSpace(pres.First().Text())
+	if len(candidate) < 2 || (candidate[0] != '{' && candidate[0] != '[') {
+		return "", false
+	}
+	if !json.Valid([]byte(candidate)) {
+		return "", false
+	}
+	return candidate, true
+}
+
 // SummarizeJSON inspects JSON structure and infers record array path, scalar fields, and pagination hints.
 func SummarizeJSON(raw []byte) (*JSONSummary, error) {
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
@@ -145,6 +182,36 @@ func SummarizeJSON(raw []byte) (*JSONSummary, error) {
 		sum.RootType = "array"
 		sum.ItemsPath = ""
 		sum.ItemCount = len(root)
+		// Handle tuple-root JSON arrays like [metadata_obj, [row_objs...]] (e.g. statistical open-data APIs).
+		if len(root) >= 2 && len(root) <= 4 {
+			bestIdx := -1
+			var bestSub []any
+			var metaObj map[string]any
+			for idx, elem := range root {
+				switch v := elem.(type) {
+				case []any:
+					if len(v) > len(bestSub) && firstObjectRow(v) != nil {
+						bestIdx = idx
+						bestSub = v
+					}
+				case map[string]any:
+					if metaObj == nil {
+						metaObj = v
+					}
+				}
+			}
+			if bestIdx >= 0 && bestSub != nil {
+				sum.ItemsPath = fmt.Sprintf("/%d", bestIdx)
+				sum.ItemCount = len(bestSub)
+				if metaObj != nil {
+					sum.PaginationHint = detectPaginationHint(metaObj)
+				}
+				if first := firstObjectRow(bestSub); first != nil {
+					sum.Fields, sum.SampleRow, sum.TotalFields = summarizeObject(first)
+				}
+				return sum, nil
+			}
+		}
 		if first := firstObjectRow(root); first != nil {
 			sum.Fields, sum.SampleRow, sum.TotalFields = summarizeObject(first)
 		}

@@ -52,7 +52,7 @@ type APISpecInput struct {
 	Headers        map[string]string `json:"headers,omitempty" jsonschema:"Optional request headers."`
 	BodyTemplate   string            `json:"body_template,omitempty" jsonschema:"Optional POST/PUT body with optional {param} placeholders."`
 	ItemsPath      string            `json:"items_path,omitempty" jsonschema:"JSON pointer to item array, e.g. '/data/items' ('' for root array)."`
-	FieldMapping   map[string]string `json:"field_mapping,omitempty" jsonschema:"output_field -> JSON pointer map (omit to keep all fields)."`
+	FieldMapping   map[string]string `json:"field_mapping,omitempty" jsonschema:"output_field -> JSON pointer (e.g. '/data/name') or '{param}' to inject a runtime param (omit to keep all fields)."`
 	Pagination     string            `json:"pagination,omitempty" jsonschema:"Pagination mode; auto-merges page_param with existing URL query params."`
 	PageParam      string            `json:"page_param,omitempty" jsonschema:"Pagination query param name (default page/offset/cursor)."`
 	StartPage      *int              `json:"start_page,omitempty" jsonschema:"Starting page index when pagination='page' (default 1; pass 0 for 0-indexed APIs)."`
@@ -74,8 +74,8 @@ type OutputSchemaInput struct {
 
 type FilterConditionInput struct {
 	Field string `json:"field" jsonschema:"Field name."`
-	Op    string `json:"op,omitempty" jsonschema:"Comparison operator (default eq)."`
-	Value any    `json:"value" jsonschema:"Compare value."`
+	Op    string `json:"op,omitempty" jsonschema:"Comparison operator (default eq): eq, ne, gt, gte, lt, lte, contains, icontains, prefix, suffix, regex, exists, is_null."`
+	Value any    `json:"value,omitempty" jsonschema:"Compare value. Optional for unary ops (exists, is_null); pass false on exists or is_null to invert."`
 }
 
 type URLExtractInput struct {
