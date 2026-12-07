@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-labelledby="title desc">
-  <title id="title">WebLens — 基于 MCP 的 AI Agent 受控网页采集与证据下推服务</title>
-  <desc id="desc">用 Go、Lua 独立进程沙箱、MySQL 与 Redis Streams 实现的自托管 MCP 网页采集与证据下推服务。</desc>
+  <title id="title">WebLens — 给 AI Agent 用的受控网页采集与证据下推 MCP 服务</title>
+  <desc id="desc">用 Go、独立进程 Lua 沙箱、MySQL 与 Redis Streams 实现的自托管 MCP 网页采集与证据核验服务。</desc>
   <defs>
     <linearGradient id="heroBg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0f1d24"/>
@@ -15,48 +15,50 @@
   <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
     <path d="M64 56h18v18H64zM88 56h18v18H88z" fill="none" stroke="#5eead4" stroke-width="2.5"/>
     <path d="M77 65h16" stroke="#5eead4" stroke-width="2.5"/>
-    <text x="122" y="70" fill="#94a3b8" font-size="13.5" font-weight="600" letter-spacing="1" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">SELF-HOSTED MCP SERVER</text>
+    <text x="122" y="70" fill="#94a3b8" font-size="13.5" font-weight="600" letter-spacing="1" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">OPEN-SOURCE MCP WEB GATEWAY</text>
 
     <text x="61" y="148" fill="#f8fafc" font-size="64" font-weight="700" letter-spacing="-2">WebLens</text>
 
-    <text x="64" y="198" fill="#e2e8f0" font-size="22" font-weight="600">AI Agent 受控网页采集与证据下推 MCP 服务</text>
-    <text x="64" y="232" fill="#94a3b8" font-size="15.5">版本化规则沉淀 · 独立进程 Lua 沙箱 · 服务端视图聚合</text>
+    <text x="64" y="198" fill="#e2e8f0" font-size="22" font-weight="600">给 AI Agent 用的受控网页采集与证据 MCP</text>
+    <text x="64" y="232" fill="#94a3b8" font-size="15.5">大网页过滤下推 · 规则沉淀复用 · 原文证据随时核验</text>
 
     <path d="M64 266h472" stroke="#233b46"/>
-    <text x="64" y="294" fill="#cbd5e1" font-size="13" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">Go 1.26  ·  MCP HTTP  ·  gopher-lua  ·  MySQL  ·  Redis</text>
+    <text x="64" y="294" fill="#cbd5e1" font-size="13" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">Go 1.26  ·  MCP HTTP  ·  Lua Sandbox  ·  MySQL 8.4  ·  Redis</text>
   </g>
 
-  <!-- Right Column: Real MCP Call / Response Snapshot -->
+  <!-- Right Column: Intuitive User Experience Preview -->
   <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
-    <rect x="614" y="34" width="530" height="272" rx="10" fill="#091318" stroke="#243f4b" stroke-width="1.2"/>
-    <path d="M614 68h530" stroke="#182d36"/>
+    <rect x="614" y="30" width="530" height="280" rx="12" fill="#091318" stroke="#243f4b" stroke-width="1.3"/>
+    <path d="M614 64h530" stroke="#182d36"/>
 
-    <text x="634" y="55" fill="#94a3b8" font-size="12" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">POST /mcp/v3  →  tools/call  gorelay_run_source</text>
-    <rect x="1032" y="42" width="96" height="20" rx="4" fill="#12312e" stroke="#1f534c"/>
-    <text x="1080" y="56" text-anchor="middle" fill="#5eead4" font-size="11.5" font-weight="600" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">cache_hit</text>
+    <circle cx="636" cy="47" r="4.5" fill="#475569"/>
+    <circle cx="652" cy="47" r="4.5" fill="#475569"/>
+    <circle cx="668" cy="47" r="4.5" fill="#475569"/>
+    <text x="686" y="51" fill="#94a3b8" font-size="12" font-weight="600">WebLens MCP (/mcp/v3)</text>
+    <rect x="1010" y="37" width="118" height="20" rx="10" fill="#12312e" stroke="#1f534c"/>
+    <text x="1069" y="51" text-anchor="middle" fill="#5eead4" font-size="11" font-weight="600">缓存命中 · 0 回源</text>
 
-    <!-- Request Summary -->
-    <text x="634" y="96" fill="#64748b" font-size="12" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">args</text>
-    <text x="682" y="96" fill="#cbd5e1" font-size="12.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">source_id="etcd_releases"  queries=[by_series, v374_urls]</text>
+    <!-- User Prompt Bubble -->
+    <rect x="634" y="78" width="490" height="34" rx="8" fill="#112530"/>
+    <text x="650" y="100" fill="#e2e8f0" font-size="12.5">“帮我按版本汇总 etcd 最新 Releases，并提取 v3.7 更新日志链接”</text>
 
-    <!-- Structured Output Block -->
-    <rect x="634" y="112" width="490" height="132" rx="7" fill="#0e1c24" stroke="#1d3540"/>
-    <text x="652" y="138" fill="#94a3b8" font-size="12.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">views.by_series</text>
-    <text x="786" y="138" fill="#f1f5f9" font-size="12.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">{"v3.7": 4, "v3.6": 3, "v3.5": 3}</text>
+    <!-- Clean Structured Response Card -->
+    <rect x="634" y="124" width="490" height="124" rx="9" fill="#0e1c24" stroke="#1d3540" stroke-width="1.2"/>
+    <text x="652" y="148" fill="#5eead4" font-size="12.5" font-weight="600">服务端过滤聚合完成，仅返回高价值结构化字段</text>
 
-    <path d="M652 152h454" stroke="#172c36"/>
-    <text x="652" y="174" fill="#94a3b8" font-size="12.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">views.v374_urls</text>
-    <text x="786" y="174" fill="#7dd3fc" font-size="12.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">.../CHANGELOG/CHANGELOG-3.7.md</text>
+    <text x="652" y="174" fill="#94a3b8" font-size="12.5">按系列统计</text>
+    <text x="748" y="174" fill="#f1f5f9" font-size="12.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">{"v3.7": 4, "v3.6": 3, "v3.5": 3}</text>
 
     <path d="M652 188h454" stroke="#172c36"/>
-    <text x="652" y="210" fill="#94a3b8" font-size="12.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">snapshot_refs[0]</text>
-    <text x="786" y="210" fill="#94a3b8" font-size="12.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">"8c3317c2...477f"  (gzip archived)</text>
+    <text x="652" y="210" fill="#94a3b8" font-size="12.5">目标链接</text>
+    <text x="748" y="210" fill="#7dd3fc" font-size="12.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">.../CHANGELOG/CHANGELOG-3.7.md</text>
 
-    <text x="652" y="232" fill="#64748b" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">upstream_http: 0   ·   truncated_to_budget: false</text>
+    <path d="M652 224h454" stroke="#172c36"/>
+    <text x="652" y="241" fill="#64748b" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">evidence_ref: cap_8c3317c2...  (SHA-256 原文归档，可随时回查)</text>
 
     <!-- Bottom Payload Contrast -->
-    <text x="634" y="280" fill="#94a3b8" font-size="12.5">上游原始分页响应 172 KB</text>
-    <path d="M784 276h34m-5-4 5 4-5 4" fill="none" stroke="#5eead4" stroke-width="1.6"/>
-    <text x="828" y="280" fill="#5eead4" font-size="12.5" font-weight="600">实际返回上下文 2.1 KB</text>
+    <text x="634" y="284" fill="#94a3b8" font-size="12.5">原始分页响应 172 KB</text>
+    <path d="M768 280h30m-5-4 5 4-5 4" fill="none" stroke="#5eead4" stroke-width="1.6"/>
+    <text x="808" y="284" fill="#5eead4" font-size="12.5" font-weight="600">返回上下文 2.1 KB（不撑爆窗口，出处可核验）</text>
   </g>
 </svg>

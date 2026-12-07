@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="330" viewBox="0 0 1200 330" role="img" aria-labelledby="title desc">
+  <title id="title">WebLens 三大核心痛点与使用闭环</title>
+  <desc id="desc">可视化展示 WebLens 如何解决 AI Agent 网页读取中的上下文臃肿、出处不可核验以及网页改版与安全越权三大痛点。</desc>
+  <rect x="0.75" y="0.75" width="1198.5" height="328.5" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
+    <text x="32" y="36" fill="#0f172a" font-size="15.5" font-weight="700">让 AI Agent 读网页更省、更准、更安全：三大核心能力</text>
+    <path d="M32 52h1136" stroke="#f1f5f9" stroke-width="1.5"/>
+
+    <!-- Card 1: Pushdown & Reuse -->
+    <rect x="32" y="72" width="360" height="232" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3"/>
+    <rect x="52" y="92" width="100" height="24" rx="12" fill="#f0fdfa" stroke="#99f6e4"/>
+    <text x="102" y="108" text-anchor="middle" fill="#0f766e" font-size="12" font-weight="700">过滤下推与复用</text>
+    <text x="52" y="142" fill="#0f172a" font-size="16" font-weight="700">告别整页 HTML 撑爆上下文</text>
+    <text x="52" y="168" fill="#64748b" font-size="12.5">痛点：几百 KB 网页直塞模型，烧 Token 又漏细节</text>
+    <path d="M52 184h320" stroke="#e2e8f0"/>
+    <text x="52" y="208" fill="#334155" font-size="13">1. 陌生链接直接抓取聚焦正文，跳过冗余标签</text>
+    <text x="52" y="232" fill="#334155" font-size="13">2. 常查站点一键发布为版本化连接器，跨会话复用</text>
+    <text x="52" y="256" fill="#0f766e" font-size="13" font-weight="600">3. 筛选、排序、分组在服务端完成，支持 CSV 导出</text>
+    <text x="52" y="286" fill="#64748b" font-size="11.5">默认热缓存期内 0 重复回源，省时省额度</text>
+
+    <!-- Card 2: Verifiable Evidence -->
+    <rect x="420" y="72" width="360" height="232" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3"/>
+    <rect x="440" y="92" width="96" height="24" rx="12" fill="#eff6ff" stroke="#bfdbfe"/>
+    <text x="488" y="108" text-anchor="middle" fill="#1d4ed8" font-size="12" font-weight="700">原文证据溯源</text>
+    <text x="440" y="142" fill="#0f172a" font-size="16" font-weight="700">每条结论都能回查原网页</text>
+    <text x="440" y="168" fill="#64748b" font-size="12.5">痛点：AI 总结容易产生幻觉，找不到可靠依据</text>
+    <path d="M440 184h320" stroke="#e2e8f0"/>
+    <text x="440" y="208" fill="#334155" font-size="13">1. 每次抓取自动压缩归档原始响应并计算 SHA-256</text>
+    <text x="440" y="232" fill="#334155" font-size="13">2. 工具返回附带 capture_ref，支持逐字回查核验</text>
+    <text x="440" y="256" fill="#1d4ed8" font-size="13" font-weight="600">3. 内置全文检索与 /evidence 原文核查页面</text>
+    <text x="440" y="286" fill="#64748b" font-size="11.5">本地快照卷 / MinIO 对象存储均可灵活归档</text>
+
+    <!-- Card 3: Security & Drift Rollback -->
+    <rect x="808" y="72" width="360" height="232" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3"/>
+    <rect x="828" y="92" width="108" height="24" rx="12" fill="#fef3c7" stroke="#fde68a"/>
+    <text x="882" y="108" text-anchor="middle" fill="#b45309" font-size="12" font-weight="700">沙箱安全与防改版</text>
+    <text x="828" y="142" fill="#0f172a" font-size="16" font-weight="700">安全出网，网页改版不覆写旧库</text>
+    <text x="828" y="168" fill="#64748b" font-size="12.5">痛点：恶意外链打穿内网，站点改版冲毁历史数据</text>
+    <path d="M828 184h320" stroke="#e2e8f0"/>
+    <text x="828" y="208" fill="#334155" font-size="13">1. 统一安全网关：阻断 SSRF、限速熔断、遵守 robots</text>
+    <text x="828" y="232" fill="#334155" font-size="13">2. 自定义解析脚本运行在无密钥独立进程 Lua 沙箱</text>
+    <text x="828" y="256" fill="#b45309" font-size="13" font-weight="600">3. 撞上拦截页或字段缺失自动回滚，保留旧版本记录</text>
+    <text x="828" y="286" fill="#64748b" font-size="11.5">自带只读管理台，随时查看连接器状态与漂移告警</text>
+  </g>
+</svg>

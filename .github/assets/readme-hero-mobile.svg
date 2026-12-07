@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="640" height="380" viewBox="0 0 640 380" role="img" aria-labelledby="title">
-  <title id="title">WebLens — 基于 MCP 的 AI Agent 受控网页采集与证据下推服务</title>
+  <title id="title">WebLens — 给 AI Agent 用的受控网页采集与证据下推 MCP 服务</title>
   <defs>
     <linearGradient id="heroBgm" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0f1d24"/>
@@ -11,18 +11,18 @@
 
   <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
     <path d="M36 34h18v18H36zM60 34h18v18H60zM49 43h16" fill="none" stroke="#5eead4" stroke-width="2.5"/>
-    <text x="94" y="48" fill="#94a3b8" font-size="13" font-weight="600" letter-spacing="0.8" font-family="ui-monospace,Consolas,monospace">SELF-HOSTED MCP SERVER</text>
+    <text x="94" y="48" fill="#94a3b8" font-size="13" font-weight="600" letter-spacing="0.8" font-family="ui-monospace,Consolas,monospace">OPEN-SOURCE MCP WEB GATEWAY</text>
 
-    <text x="34" y="122" fill="#f8fafc" font-size="56" font-weight="700" letter-spacing="-2">WebLens</text>
-    <text x="36" y="166" fill="#e2e8f0" font-size="21" font-weight="600">AI Agent 受控网页采集与证据下推 MCP</text>
-    <text x="36" y="198" fill="#94a3b8" font-size="15">版本化规则 · 进程沙箱 · 服务端视图聚合</text>
+    <text x="34" y="120" fill="#f8fafc" font-size="56" font-weight="700" letter-spacing="-2">WebLens</text>
+    <text x="36" y="164" fill="#e2e8f0" font-size="21" font-weight="600">给 AI Agent 用的受控网页采集与证据 MCP</text>
+    <text x="36" y="196" fill="#94a3b8" font-size="14.5">大网页过滤下推 · 规则沉淀复用 · 原文随时核验</text>
 
-    <rect x="36" y="224" width="568" height="122" rx="8" fill="#091318" stroke="#243f4b"/>
-    <text x="52" y="250" fill="#5eead4" font-size="12.5" font-family="ui-monospace,Consolas,monospace">POST /mcp/v3 · gorelay_run_source · cache_hit</text>
-    <path d="M52 262h536" stroke="#182d36"/>
-    <text x="52" y="286" fill="#f1f5f9" font-size="12.5" font-family="ui-monospace,Consolas,monospace">by_series: {"v3.7":4, "v3.6":3, "v3.5":3}</text>
-    <text x="52" y="308" fill="#7dd3fc" font-size="12.5" font-family="ui-monospace,Consolas,monospace">v374_urls: .../CHANGELOG-3.7.md</text>
-    <text x="52" y="332" fill="#94a3b8" font-size="12">上游原始响应 172 KB  ──▶  </text>
-    <text x="208" y="332" fill="#5eead4" font-size="12" font-weight="600">MCP 返回 2.1 KB</text>
+    <rect x="36" y="220" width="568" height="128" rx="9" fill="#091318" stroke="#243f4b"/>
+    <text x="52" y="246" fill="#5eead4" font-size="13" font-weight="600">WebLens /mcp/v3 · 缓存命中 0 回源</text>
+    <path d="M52 258h536" stroke="#182d36"/>
+    <text x="52" y="282" fill="#f1f5f9" font-size="12.5" font-family="ui-monospace,Consolas,monospace">按系列统计: {"v3.7":4, "v3.6":3, "v3.5":3}</text>
+    <text x="52" y="306" fill="#7dd3fc" font-size="12.5" font-family="ui-monospace,Consolas,monospace">原文归档: SHA-256 Gzip 快照随时可核验</text>
+    <text x="52" y="332" fill="#94a3b8" font-size="12">原始网页 172 KB  ──▶  </text>
+    <text x="190" y="332" fill="#5eead4" font-size="12" font-weight="600">返回上下文 2.1 KB（不烧 Token）</text>
   </g>
 </svg>
