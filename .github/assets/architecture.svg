@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" role="img" aria-labelledby="title desc">
-  <title id="title">GoRelay 进程与数据流拓扑</title>
+  <title id="title">WebLens 进程与数据流拓扑</title>
   <desc id="desc">展示 MCP Client、app 服务、MySQL、publisher、Redis Streams、worker、lua-runner 子进程、SafeClient 与外部目标源之间的运行拓扑。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -21,9 +21,9 @@
     <text x="986" y="35" fill="#475569" font-size="12.5">异步调度与隔离抓取</text>
     <path d="M32 52h1136" stroke="#f1f5f9" stroke-width="1.5"/>
 
-    <!-- Group Background: GoRelay Docker Stack -->
+    <!-- Group Background: WebLens Docker Stack -->
     <rect x="210" y="68" width="790" height="332" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-dasharray="4 4"/>
-    <text x="228" y="90" fill="#64748b" font-size="11.5" font-weight="600" font-family="ui-monospace,Consolas,monospace">GoRelay Stack (Docker Compose)</text>
+    <text x="228" y="90" fill="#64748b" font-size="11.5" font-weight="600" font-family="ui-monospace,Consolas,monospace">WebLens Stack (Docker Compose)</text>
 
     <!-- Node 1: MCP Client (Outside Stack, Left) -->
     <rect x="28" y="182" width="144" height="96" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/>

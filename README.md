@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(max-width: 640px)" srcset=".github/assets/readme-hero-mobile.svg">
-    <img src=".github/assets/readme-hero.svg" alt="GoRelay — 自托管的 MCP 外部数据连接器服务" width="1200">
+    <img src=".github/assets/readme-hero.svg" alt="WebLens — 基于 MCP 的 AI Agent 受控网页采集与证据下推服务" width="1200">
   </picture>
 </p>
 
@@ -15,9 +15,11 @@
 
 ---
 
-**GoRelay** 是一个可自托管的网页采集 MCP。给它一个陌生 URL，可以直接读取正文和核查原始证据。遇到需要反复采集的来源，可以把已经验证的提取规则发布为版本化连接器。
+**WebLens**（原名 GoRelay）是一个基于 MCP 的可自托管 AI Agent 受控网页采集与证据下推服务。给它一个陌生 URL，可以直接读取正文和核查原始证据；遇到需要反复采集的来源，可以把已经验证的提取规则发布为版本化连接器。
 
-可以从抓取、搜索或站内链接发现开始，再用探测和试跑确定字段。连接器跨会话保留提取规则、分页和校验逻辑。后续可按参数刷新、筛选缓存结果、导出 CSV，并凭采集记录回查原文。GoRelay 以 Go、独立进程 Lua 沙箱、MySQL 和 Redis Streams 实现，支持 Claude Code、Cursor、Codex 等 MCP 客户端。
+可以从抓取、搜索或站内链接发现开始，再用探测和试跑确定字段。连接器跨会话保留提取规则、分页和校验逻辑。后续可按参数刷新、筛选缓存结果、导出 CSV，并凭采集记录回查原文。WebLens 以 Go、独立进程 Lua 沙箱、MySQL 8.4 和 Redis Streams 实现，支持 Claude Code、Cursor、Codex 等 MCP 客户端，并已作为外部比价取证服务接入 [**ShopMind**](https://github.com/KamiNeko-pre/ShopMind) 电商交易 Agent 系统。
+
+> **兼容性说明**：为保持现有 MCP 客户端与部署配置向后兼容，代码中的 MCP 工具名（`gorelay_*`）、环境变量前缀（`GORELAY_*`）与二进制命令沿用历史前缀，无需修改既有集成配置。
 
 ## 适用边界
 
@@ -32,8 +34,8 @@
 ### 1. 不装 Docker，10 秒运行离线仿真（需要 Go 1.26+）
 
 ```bash
-git clone https://github.com/KamiNeko-pre/GoRelay.git
-cd GoRelay
+git clone https://github.com/KamiNeko-pre/WebLens.git
+cd WebLens
 go run ./cmd/bench-mcp -mode sim
 ```
 
@@ -79,7 +81,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 ```json
 {
   "mcpServers": {
-    "gorelay": {
+    "weblens": {
       "type": "http",
       "url": "http://127.0.0.1:8080/mcp/v3",
       "headers": {
@@ -102,7 +104,7 @@ GORELAY_ADMIN_TOKEN=local-dev-admin-token go run ./cmd/mcp-check -url http://127
 
 <picture>
   <source media="(max-width: 640px)" srcset=".github/assets/architecture-mobile.svg">
-  <img src=".github/assets/architecture.svg" alt="GoRelay 进程与数据流拓扑">
+  <img src=".github/assets/architecture.svg" alt="WebLens 进程与数据流拓扑">
 </picture>
 
 - **连接器 MCP 工具**：连接器持久化在 MySQL 中按域名或关键词检索，不为各连接器动态注册工具。握手指令控制在 `<2 KiB` 内并附带活跃连接器 `kind`、`params=[...]` 参数与字段类型；支持 `kind="discovery"` 参数化垂直发现（通过 `job_record_hits` 与 `active_dedup_key` 精确隔离多参数查询结果及历史版本，兼容合法 `0` 行空结果），单次查询支持最多 4 个服务端视图（过滤、排序、分组、URL 提取），大结果集直接走 JSON / CSV / Markdown 多格式导出接口。
@@ -110,7 +112,7 @@ GORELAY_ADMIN_TOKEN=local-dev-admin-token go run ./cmd/mcp-check -url http://127
 - **静默漂移拦截与版本回滚**：数据落库前校验必填字段、行数基线和伪 `200` 拦截页，异常时回滚本次数据事务保留旧记录，并独立记录 `DriftEvent`；历史版本不可变留存，支持通过 `rollback_to` 切回。入库前同时剥离 `<script>` 与不可见控制字符。
 - **跨副本防击穿、Outbox 断点续跑与同步 Gzip 溯源**：多页任务与异步刷新走 `MySQL Outbox → Redis Streams → Worker`；并发刷新通过进程内 `dedupFlights` 叠加 MySQL 可空唯一键 `UNIQUE(inflight_dedup_key)` 合并，在绑定单连接事务内以 `GET_LOCK` 串行建单直至 `COMMIT` 后再 `RELEASE_LOCK`，消除高并发终态置 `NULL` 释放时的 InnoDB `1213` 死锁。Worker 提交 MySQL 租约后确认 Redis 唤醒。恢复循环扫描超时未认领的已发布任务和租约过期的执行中任务，在一个事务中使旧令牌失效、递增 `dispatch_attempt` 并写入下一次派发。新 Worker 从已提交的 `checkpoint` 继续。多响应批次按 `_evidence_url` / `_snapshot_idx` 逐行精确绑定（未匹配显式标记 `unmatched`），原始响应在事务提交前同步有界并发写入 Gzip（SHA-256 校验），基于 MySQL `FULLTEXT ngram` + 复合覆盖索引 `idx_snapshot_source_cover` 实现跨副本一致的多切片原文检索（并保留进程内 BM25 倒排组件）。入口 `trace_id`（支持 W3C `traceparent` / `X-Trace-Id`）贯通连接器任务、`TaskEvent` 与独立进程运行器。
 
-GoRelay 不内置聊天模型（不在工具内部嵌套 Agent 循环），完整模块边界与表结构见 [`docs/architecture-v2.md`](docs/architecture-v2.md)。
+WebLens 不内置聊天模型（不在工具内部嵌套 Agent 循环），完整模块边界与表结构见 [`docs/architecture-v2.md`](docs/architecture-v2.md)。
 
 ---
 
@@ -121,7 +123,7 @@ GoRelay 不内置聊天模型（不在工具内部嵌套 Agent 循环），完�
 > 复现入口：`MYSQL_INTEGRATION_DSN="root:@tcp(127.0.0.1:3306)/gorelay?charset=utf8mb4&parseTime=True&loc=UTC" REDIS_ADDR="127.0.0.1:6379" go run ./cmd/bench-mcp -mode v3-rigor`  
 > 完整测试报告、环境信息与 `EXPLAIN ANALYZE` 摘要见 [`docs/verification/benchmark_report.md`](docs/verification/benchmark_report.md)。
 
-| 评测维度 | 基准 / 公平对照条件 | GoRelay v3 实测结果（`e05a6ac`） | 源码对照入口 |
+| 评测维度 | 基准 / 公平对照条件 | WebLens v3 实测结果（`e05a6ac`） | 源码对照入口 |
 | :--- | :--- | :--- | :--- |
 | **安全隔离与双域名故障熔断 `E-Sec`** | 22 类安全/资源向量；双域 15s 三阶段压测（2s 正常 + 8s 故障域 `429+350ms` 慢故障 + 5s 自愈，共享 8 槽池）；50 并发 `-child` 进程（`cap=4`） | **`22/22` 向量全拦截**（含 IPv4-mapped/NAT64/6to4/Teredo、元数据、Render 前置拦截、`>5 MiB` 流式截断、`Lua` 上下文超时与 `-child` 零环境变量隔离）；<br>健康域 B P95 由 `365.78 ms` → **`32.60 ms`（`-91.1%`，`11.22×`）**、完成量 **`175 → 3,421`（`19.55×`）**、故障域穿透 `179 → 24`、恢复后 `387/387` 自愈；<br>50 并发 `-child`：`50/50` 成功、`0` 凭据环境变量泄露、P50 `211.31 ms` / P95 `370.75 ms` | `cmd/bench-mcp -mode v3-rigor` |
 | **双副本热点倾斜消融与 `1213` 死锁根治 `E-Hot`** | 2 独立副本 + 真实 MySQL + 20 源二八倾斜稳态压测（A 无去重 vs B 仅进程内 Singleflight vs C 两级全开）；另行 `100` 轮 × `8` 并发直压同一热键（`800` 次冲突） | A **`28.29 QPS` / P95 `1,225.06 ms` / 回源占比 `100%`** → B **`85.18 QPS` / P95 `684.33 ms` / `33.11%`** → C **`155.37 QPS`（`5.49×` vs A、`1.82×` vs B）/ P95 `349.76 ms` / `21.90%`（vs B 再降 `33.86%`，总降 `78.10%`）/ `0` 报错**；<br>`100` 轮 × `8` 并发单热键直压：**`0` 次 InnoDB `1213` 死锁、`0` 未捕获错、精准建单 `100`** | `cmd/bench-mcp -mode v3-rigor` |
@@ -142,7 +144,7 @@ GoRelay 不内置聊天模型（不在工具内部嵌套 Agent 循环），完�
 - **公平约束**：对照组 `/mcp/v3-raw` 仅开放纯抓取工具（`gorelay_fetch` + `gorelay_evidence`），与 `/mcp/v3`（6 核心工具）**共享同一个 `cmd/eval-mcp` 隔离 MySQL 实例与 1 小时 URL 快照缓存**，单次分片最高支持 64 KiB 读取与多轮分页；冷启动 Session 1（T1–T5：漏洞公告防注入核验、Ashby `529 KB` 榜单、etcd 4 页 `666 KB` Releases、HN Algolia 有/无命中、SSRF 元数据拦截）与跨会话 Session 2（T6–T9：无记忆接手复查 Ashby/etcd 及新增 Palantir Lever `257 KB`、Cloudflare Greenhouse `214 KB`）全部**经 `transcript_full.jsonl` 审计为 `0` 仓库文件偷看且全部使用纯 MCP 工具完成**。
 - **对比结果（双方均完成 **`9/9` 满分准确率**）**：
 
-| 指标（S1 冷启动 + S2 跨会话合计） | `/mcp/v3-raw`（纯网页抓取基线） | `/mcp/v3`（GoRelay v3 连接器+下推） | 实测变化 |
+| 指标（S1 冷启动 + S2 跨会话合计） | `/mcp/v3-raw`（纯网页抓取基线） | `/mcp/v3`（WebLens v3 连接器+下推） | 实测变化 |
 | :--- | :---: | :---: | :---: |
 | **任务通过率** | `9/9`（S1 `5/5`，S2 `4/4`） | `9/9`（S1 `5/5`，S2 `4/4`） | 同等准确 |
 | **宿主智能体规划轮次** | `45` 轮（S1 `15` + S2 `30`） | `25` 轮（S1 `12` + S2 `13`） | **`-44.44%`** |
@@ -192,9 +194,9 @@ GoRelay 不内置聊天模型（不在工具内部嵌套 Agent 循环），完�
 
 调用 `gorelay_fetch({"url":"https://example.com/","max_bytes":4096})` 后，可用响应中的 `capture_ref` 和 `next_offset` 续读同一次抓取。用 `gorelay_evidence({"capture_refs":["<capture_ref>"],"query":"Example Domain"})` 核验原文时，查询默认为字面量。新 HTTP 捕获归档并校验字符转码前的响应字节。证据片段按 UTF-8 返回，转码后的偏移附 `byte_offset_encoding`。只给 `query` 时，查询 Worker 已索引的 Markdown 切片，再核验归档响应。
 
-只知道域名时，可以调用 `gorelay_probe({"url":"www.iana.org","link_query":"domains"})` 获取入口页上匹配的同站链接。探测直接 JSON 接口后，可带 `probe_ref` 和所需 `output_schema` 调用 `gorelay_deploy`。无分页提示时 GoRelay 从已抓到的样本生成 API 草案。发现分页提示时，请提供明确的分页规则。试跑默认返回样例，确认后再以 `dry_run=false` 发布。
+只知道域名时，可以调用 `gorelay_probe({"url":"www.iana.org","link_query":"domains"})` 获取入口页上匹配的同站链接。探测直接 JSON 接口后，可带 `probe_ref` 和所需 `output_schema` 调用 `gorelay_deploy`。无分页提示时 WebLens 从已抓到的样本生成 API 草案。发现分页提示时，请提供明确的分页规则。试跑默认返回样例，确认后再以 `dry_run=false` 发布。
 
-归档默认写本地快照卷。跨主机部署时，将 App 和 Worker 的 `GORELAY_MINIO_ENDPOINT`、`GORELAY_MINIO_BUCKET`、`GORELAY_MINIO_ACCESS_KEY`、`GORELAY_MINIO_SECRET_KEY` 指向同一个已有私有桶。切换时保留本地卷以兼容旧捕获，或按原对象键把旧文件复制到桶中。Worker 每小时回收超过 30 天且无记录、作业或缓存引用的捕获，零引用对象再保留 24 小时。桶内的 `blobs/` 前缀由 GoRelay 管理。
+归档默认写本地快照卷。跨主机部署时，将 App 和 Worker 的 `GORELAY_MINIO_ENDPOINT`、`GORELAY_MINIO_BUCKET`、`GORELAY_MINIO_ACCESS_KEY`、`GORELAY_MINIO_SECRET_KEY` 指向同一个已有私有桶。切换时保留本地卷以兼容旧捕获，或按原对象键把旧文件复制到桶中。Worker 每小时回收超过 30 天且无记录、作业或缓存引用的捕获，零引用对象再保留 24 小时。桶内的 `blobs/` 前缀由 WebLens 管理。
 
 复跑共享归档验收时，设置 `MYSQL_INTEGRATION_DSN`，并用 `GORELAY_TEST_MINIO_ENDPOINT`、`GORELAY_TEST_MINIO_BUCKET`、`GORELAY_TEST_MINIO_ACCESS_KEY`、`GORELAY_TEST_MINIO_SECRET_KEY` 指向独立测试桶。运行 `go test -v ./internal/pipeline -run '^TestCaptureGCReclaimsOnlyUnpinnedObjectsDB$' -count=1`。用例以两个 MinIO 客户端核对写后立即可读、宽限期内保留、零引用回收和作业引用保留。
 
@@ -218,15 +220,15 @@ GoRelay 不内置聊天模型（不在工具内部嵌套 Agent 循环），完�
 
 ### v3 公网任务对照
 
-使用 Codex CLI 0.171.0-alpha.13.2 和 `gpt-6.2-sol`（medium），对两页 Quotes to Scrape 和 Flask 的三条 GitHub Releases 做同题对照。首次读取 Einstein 语录和发布时间，另开会话读取 Mark Twain 语录和发布标志。依据直接下载的公开响应逐字段对账，每组各运行一次，人工介入为 0。本机隔离 GoRelay 的抓取、发布和运行工具在评测会话中预授权。耗时包括宿主启动、模型请求、抓取和失败重试。Token 为未缓存输入与输出之和。 [语录第 1 页](https://quotes.toscrape.com/page/1/) · [语录第 2 页](https://quotes.toscrape.com/page/2/) · [发布 API](https://api.github.com/repos/pallets/flask/releases?per_page=3)
+使用 Codex CLI 0.171.0-alpha.13.2 和 `gpt-6.2-sol`（medium），对两页 Quotes to Scrape 和 Flask 的三条 GitHub Releases 做同题对照。首次读取 Einstein 语录和发布时间，另开会话读取 Mark Twain 语录和发布标志。依据直接下载的公开响应逐字段对账，每组各运行一次，人工介入为 0。本机隔离 WebLens 的抓取、发布和运行工具在评测会话中预授权。耗时包括宿主启动、模型请求、抓取和失败重试。Token 为未缓存输入与输出之和。 [语录第 1 页](https://quotes.toscrape.com/page/1/) · [语录第 2 页](https://quotes.toscrape.com/page/2/) · [发布 API](https://api.github.com/repos/pallets/flask/releases?per_page=3)
 
 | 工具 | 首次正确题数 | 首次耗时 | 首次 Token | 跨会话正确题数 | 跨会话耗时 | 跨会话 Token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| GoRelay v3 | 2/2 | 123.19 s | 49,244 | 2/2 | 21.16 s | 31,159 |
+| WebLens v3 | 2/2 | 123.19 s | 49,244 | 2/2 | 21.16 s | 31,159 |
 | Codex 原生网页工具 | 0/2 | 30.12 s | 23,095 | 1/2 | 28.34 s | 17,344 |
 | Firecrawl 免登录入口 | 0/2 | 31.89 s | 33,559 | 0/2 | 38.68 s | 22,694 |
 
-- GoRelay 首轮有 26 次 MCP 调用。模型为应对固定字段预览上限多次试跑和发布，期间一次 `probe_ref` 过期。第二轮两次调用均命中原作业，读取了 20 条语录和 3 条发布记录。随后补上了 `gorelay_run_source.max_field_chars`，默认仍为 240，可设到 2048，已保存的作业可以直接重读较长字段。上表记录修改前的模型运行。
+- WebLens 首轮有 26 次 MCP 调用。模型为应对固定字段预览上限多次试跑和发布，期间一次 `probe_ref` 过期。第二轮两次调用均命中原作业，读取了 20 条语录和 3 条发布记录。随后补上了 `gorelay_run_source.max_field_chars`，默认仍为 240，可设到 2048，已保存的作业可以直接重读较长字段。上表记录修改前的模型运行。
 - 原生网页工具两轮均无法读取指定的 GitHub Releases API，首轮还有语录因引用字数限制未完整输出。
 - Firecrawl 两轮均报告匿名抓取不可用，直接 REST 探测返回 403。表中耗时和 Token 包含这次真实失败，已认证 Firecrawl 的速度和准确率仍未测量。 [Firecrawl 免登录访问范围](https://docs.firecrawl.dev/mcp-server/keyless)
 
@@ -245,7 +247,7 @@ Linux runner 子进程默认使用 `GOMEMLIMIT=128MiB` 与 `GOGC=50`，父进程
 
 | 路径 | 用途 |
 | :--- | :--- |
-| `POST/GET /mcp/v3` | GoRelay v3 Streamable HTTP MCP，六个核心工具和可选搜索 |
+| `POST/GET /mcp/v3` | WebLens v3 Streamable HTTP MCP，六个核心工具和可选搜索 |
 | `POST/GET /mcp` | 兼容旧客户端的 Streamable HTTP MCP |
 | `GET /api/v1/connectors` | 连接器列表与缓存状态 |
 | `GET /api/v1/metrics/summary` | 命中类型、延迟、入库量与漂移汇总 |
@@ -273,4 +275,4 @@ Linux runner 子进程默认使用 `GOMEMLIMIT=128MiB` 与 `GOGC=50`，父进程
 
 ---
 
-<p align="center">GoRelay · <a href="LICENSE">MIT License</a></p>
+<p align="center">WebLens · <a href="LICENSE">MIT License</a></p>

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="640" height="380" viewBox="0 0 640 380" role="img" aria-labelledby="title">
-  <title id="title">GoRelay — 自托管的 MCP 外部数据连接器服务</title>
+  <title id="title">WebLens — 基于 MCP 的 AI Agent 受控网页采集与证据下推服务</title>
   <defs>
     <linearGradient id="heroBgm" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0f1d24"/>
@@ -13,12 +13,12 @@
     <path d="M36 34h18v18H36zM60 34h18v18H60zM49 43h16" fill="none" stroke="#5eead4" stroke-width="2.5"/>
     <text x="94" y="48" fill="#94a3b8" font-size="13" font-weight="600" letter-spacing="0.8" font-family="ui-monospace,Consolas,monospace">SELF-HOSTED MCP SERVER</text>
 
-    <text x="34" y="122" fill="#f8fafc" font-size="56" font-weight="700" letter-spacing="-2">GoRelay</text>
-    <text x="36" y="166" fill="#e2e8f0" font-size="22" font-weight="600">自托管的 MCP 外部数据连接器服务</text>
+    <text x="34" y="122" fill="#f8fafc" font-size="56" font-weight="700" letter-spacing="-2">WebLens</text>
+    <text x="36" y="166" fill="#e2e8f0" font-size="21" font-weight="600">AI Agent 受控网页采集与证据下推 MCP</text>
     <text x="36" y="198" fill="#94a3b8" font-size="15">版本化规则 · 进程沙箱 · 服务端视图聚合</text>
 
     <rect x="36" y="224" width="568" height="122" rx="8" fill="#091318" stroke="#243f4b"/>
-    <text x="52" y="250" fill="#5eead4" font-size="12.5" font-family="ui-monospace,Consolas,monospace">gorelay_run_connector  ·  cache_hit (0 HTTP)</text>
+    <text x="52" y="250" fill="#5eead4" font-size="12.5" font-family="ui-monospace,Consolas,monospace">POST /mcp/v3 · gorelay_run_source · cache_hit</text>
     <path d="M52 262h536" stroke="#182d36"/>
     <text x="52" y="286" fill="#f1f5f9" font-size="12.5" font-family="ui-monospace,Consolas,monospace">by_series: {"v3.7":4, "v3.6":3, "v3.5":3}</text>
     <text x="52" y="308" fill="#7dd3fc" font-size="12.5" font-family="ui-monospace,Consolas,monospace">v374_urls: .../CHANGELOG-3.7.md</text>
