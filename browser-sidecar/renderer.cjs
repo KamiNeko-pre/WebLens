@@ -215,12 +215,60 @@ function richnessScore(entry) {
   return arr * Math.max(1, fields) + (entry.method === "POST" ? 50 : 0);
 }
 
+// 与真实桌面 Chrome 对齐的指纹基线。headless shell 默认 UA 会带 HeadlessChrome，
+// 且 navigator.webdriver / plugins / chrome 对象为空，是最容易被挑战页识别的特征。
+const STEALTH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+function STEALTH_INIT() {
+  Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+  Object.defineProperty(navigator, "languages", { get: () => ["en-US", "en"] });
+  Object.defineProperty(navigator, "plugins", {
+    get: () => [
+      { name: "PDF Viewer", filename: "internal-pdf-viewer" },
+      { name: "Chrome PDF Viewer", filename: "internal-pdf-viewer" },
+      { name: "Chromium PDF Viewer", filename: "internal-pdf-viewer" },
+      { name: "Microsoft Edge PDF Viewer", filename: "internal-pdf-viewer" },
+      { name: "WebKit built-in PDF", filename: "internal-pdf-viewer" },
+    ],
+  });
+  if (!window.chrome) window.chrome = {};
+  if (!window.chrome.runtime) window.chrome.runtime = {};
+  try {
+    const perms = window.navigator.permissions;
+    const origQuery = perms && perms.query;
+    if (origQuery) {
+      perms.query = (p) =>
+        p && p.name === "notifications"
+          ? Promise.resolve({ state: Notification.permission })
+          : origQuery.call(perms, p);
+    }
+  } catch (_) {}
+  try {
+    const getParam = WebGLRenderingContext.prototype.getParameter;
+    WebGLRenderingContext.prototype.getParameter = function (p) {
+      if (p === 37445) return "Intel Inc.";
+      if (p === 37446) return "Intel Iris OpenGL Engine";
+      return getParam.call(this, p);
+    };
+  } catch (_) {}
+}
+
 async function launchBrowser() {
   const b = await chromium.launch({
     chromiumSandbox: true,
     timeout: 10000,
     proxy: { server: "http://egress-proxy:3128", bypass: "<-loopback>" },
-    args: ["--disable-dev-shm-usage", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+    args: [
+      "--disable-dev-shm-usage",
+      "--disable-quic",
+      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      // 反自动化指纹：去掉 navigator.webdriver 与 --enable-automation 痕迹
+      "--disable-blink-features=AutomationControlled",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-infobars",
+      "--disable-features=IsolateOrigins,site-per-process",
+    ],
   });
   return b;
 }
@@ -258,7 +306,7 @@ async function main() {
     })();
   };
 
-  const server = http.createServer({ requestTimeout: 25000, headersTimeout: 5000 }, async (req, res) => {
+  const server = http.createServer({ requestTimeout: 36000, headersTimeout: 5000 }, async (req, res) => {
     if (req.method === "GET" && req.url === "/healthz") {
       return reply(res, 200, { ready: true });
     }
@@ -273,12 +321,24 @@ async function main() {
     let context;
     let transferExceeded = false;
     const close = () => { if (context) context.close().catch(() => {}); };
-    const timeout = setTimeout(close, 22000);
+    const timeout = setTimeout(close, 34000);
     res.once("close", close);
     try {
       const { target, waitSelector, waitMS } = await readInput(req);
       if (res.destroyed) return;
-      context = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
+      context = await browser.newContext({
+        acceptDownloads: false,
+        serviceWorkers: "block",
+        userAgent: STEALTH_UA,
+        locale: "en-US",
+        timezoneId: "America/New_York",
+        viewport: { width: 1920, height: 1080 },
+        deviceScaleFactor: 1,
+        isMobile: false,
+        hasTouch: false,
+        colorScheme: "light",
+      });
+      await context.addInitScript(STEALTH_INIT);
       if (res.destroyed) return;
       await context.route("**/*", async (route) => {
         if (transferExceeded) {
@@ -354,7 +414,7 @@ async function main() {
         })();
         pendingCaptures.push(task);
       });
-      const topResponse = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 12000 });
+      const topResponse = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 20000 });
       if (transferExceeded) {
         return reply(res, 413, { error: "page transfer budget exceeded" });
       }
@@ -363,9 +423,11 @@ async function main() {
         return reply(res, 502, { error: `browser navigation failed (HTTP ${st})` });
       }
       if (waitSelector) {
-        await page.locator(waitSelector).first().waitFor({ state: "attached", timeout: 2500 }).catch(() => {});
+        // Google 这类重 JS 站点在 domcontentloaded 之后仍会替换成 enablejs 降级页，
+        // 2.5s 窗口不足以等到真实结果容器，放宽到 7s。
+        await page.locator(waitSelector).first().waitFor({ state: "attached", timeout: 7000 }).catch(() => {});
       }
-      await page.waitForLoadState("networkidle", { timeout: Math.max(1500, waitMS) }).catch(() => {});
+      await page.waitForLoadState("networkidle", { timeout: Math.max(2500, waitMS) }).catch(() => {});
       if (apisByKey.size === 0) {
         await page.waitForTimeout(Math.min(500, waitMS));
       }
