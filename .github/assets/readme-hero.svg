@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-labelledby="title desc">
-  <title id="title">WebLens — 给 AI Agent 用的受控网页采集与证据下推 MCP 服务</title>
-  <desc id="desc">用 Go、独立进程 Lua 沙箱、MySQL 与 Redis Streams 实现的自托管 MCP 网页采集与证据核验服务。</desc>
+  <title id="title">WebLens — 给 AI Agent 用的可复用数据源与规则维护 MCP 服务</title>
+  <desc id="desc">用 Go、受限独立进程 Lua 沙箱、MySQL 与 Redis Streams 实现的自托管 MCP 外部数据源与规则维护服务。</desc>
   <defs>
     <linearGradient id="heroBg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0f1d24"/>
@@ -19,8 +19,8 @@
 
     <text x="61" y="148" fill="#f8fafc" font-size="64" font-weight="700" letter-spacing="-2">WebLens</text>
 
-    <text x="64" y="198" fill="#e2e8f0" font-size="22" font-weight="600">给 AI Agent 用的受控网页采集与证据 MCP</text>
-    <text x="64" y="232" fill="#94a3b8" font-size="15.5">大网页过滤下推 · 规则沉淀复用 · 原文证据随时核验</text>
+    <text x="64" y="198" fill="#e2e8f0" font-size="22" font-weight="600">Agent 可复用外部数据源与规则维护 MCP</text>
+    <text x="64" y="232" fill="#94a3b8" font-size="15.5">一次探索跨会话复用 · 改版回滚助 AI 修复 · 原文溯源</text>
 
     <path d="M64 266h472" stroke="#233b46"/>
     <text x="64" y="294" fill="#cbd5e1" font-size="13" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">Go 1.26  ·  MCP HTTP  ·  Lua Sandbox  ·  MySQL 8.4  ·  Redis</text>

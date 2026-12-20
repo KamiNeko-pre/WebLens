@@ -22,7 +22,7 @@
     <rect x="24" y="334" width="592" height="122" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
     <text x="44" y="364" fill="#475569" font-size="13" font-weight="700" font-family="ui-monospace,Consolas,monospace">worker + lua-runner (-child)</text>
     <text x="44" y="392" fill="#0f172a" font-size="18" font-weight="700">可靠执行与进程隔离沙箱</text>
-    <text x="44" y="420" fill="#475569" font-size="14.5">租约续期 · XAUTOCLAIM · CAS 页级断点续跑</text>
+    <text x="44" y="420" fill="#475569" font-size="14.5">MySQL 租约 · run_token CAS · 页级断点续跑</text>
     <text x="44" y="444" fill="#64748b" font-size="14">http_api 执行器 | 只读 FS 无密钥子进程 Lua</text>
 
     <path d="M320 460v22m-5-5 5 5 5-5" fill="none" stroke="#64748b" stroke-width="1.8"/>
@@ -38,7 +38,7 @@
     <text x="44" y="662" fill="#475569" font-size="13" font-weight="700" font-family="ui-monospace,Consolas,monospace">Pipeline → MySQL 8.4 + Disk Snapshots</text>
     <text x="44" y="690" fill="#0f172a" font-size="18" font-weight="700">漂移回滚、清洗去重与原文归档</text>
     <text x="44" y="720" fill="#475569" font-size="14.5">伪 200 / 缺字段自动回滚，不覆盖旧数据</text>
-    <text x="44" y="748" fill="#475569" font-size="14.5">脚本标签净化 · 实体哈希去重 · SHA-256 Gzip + BM25</text>
+    <text x="44" y="748" fill="#475569" font-size="14.5">同表 is_current 原子切换 · SHA-256 Gzip + ngram</text>
     <text x="44" y="774" fill="#64748b" font-size="13.5">大结果集通过鉴权 HTTP 导出 CSV / JSON / Markdown</text>
   </g>
 </svg>
