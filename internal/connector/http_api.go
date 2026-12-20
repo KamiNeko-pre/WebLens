@@ -19,10 +19,11 @@ import (
 )
 
 type apiCursorState struct {
-	Page       int    `json:"page,omitempty"`
-	Offset     int    `json:"offset,omitempty"`
-	Cursor     string `json:"cursor,omitempty"`
-	PagesDone  int    `json:"pages_done,omitempty"`
+	Page      int    `json:"page,omitempty"`
+	Offset    int    `json:"offset,omitempty"`
+	Cursor    string `json:"cursor,omitempty"`
+	PagesDone int    `json:"pages_done,omitempty"`
+	Done      bool   `json:"done,omitempty"`
 }
 
 // ExecuteHTTPAPI runs a declarative APISpec through fetchgov.SafeClient with
@@ -87,6 +88,9 @@ func executeHTTPAPIWithFetch(
 		if rawCP != nil {
 			encoded, _ := json.Marshal(rawCP)
 			_ = json.Unmarshal(encoded, &state)
+			if state.Done {
+				return nil, nil, nil
+			}
 			if state.Page < startPage {
 				state.Page = startPage
 			}
@@ -171,11 +175,15 @@ func executeHTTPAPIWithFetch(
 		}
 		allRows = append(allRows, pageRows...)
 
+		pagMode := strings.ToLower(strings.TrimSpace(spec.Pagination))
+		isPaginated := pagMode != "" && pagMode != "none"
 		nextState, hasMore := computeNextCursor(root, spec, state, len(pageRows))
 		if cp != nil && cp.Save != nil {
 			var nextCursor any
 			if hasMore {
 				nextCursor = nextState
+			} else if isPaginated && (len(pageRows) > 0 || state.PagesDone > 0) {
+				nextCursor = apiCursorState{Done: true, PagesDone: state.PagesDone + 1}
 			}
 			if err := cp.Save(ctx, nextCursor, pageRows, []acquisition.Response{resp}); err != nil {
 				return allRows, allEvidence, err

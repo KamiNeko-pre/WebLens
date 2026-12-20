@@ -1787,6 +1787,9 @@ func (s *Service) validateAPITrial(ctx context.Context, spec APISpec, params map
 	if spec.MaxPages == 1 {
 		nextCursor = nil
 	}
+	if st, ok := nextCursor.(apiCursorState); ok && st.Done {
+		nextCursor = nil
+	}
 	trialSchema := schema
 	if nextCursor != nil && trialSchema.MinRows > 1 {
 		// Multi-page trial validates page 1 schema & non-empty yield without double-fetching;

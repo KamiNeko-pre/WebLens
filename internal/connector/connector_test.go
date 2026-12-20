@@ -95,6 +95,132 @@ func TestExecuteHTTPAPIPaginationCheckpointResumeAndCycleGuard(t *testing.T) {
 	}
 }
 
+func TestExecuteHTTPAPILastPageDoneCursorNoRefetch(t *testing.T) {
+	var fetchedPages []string
+	cfg := fetchgov.DefaultConfig()
+	cfg.RespectRobots = false
+	cfg.RequestsPerSec = 100
+	cfg.Burst = 100
+	cfg.RequesterFactory = func(acquisition.Policy) (fetchgov.Requester, error) {
+		return &apiStubRequester{fn: func(_ context.Context, opts acquisition.RequestOptions) (acquisition.Response, error) {
+			u, _ := url.Parse(opts.URL)
+			p := u.Query().Get("page")
+			if p == "" {
+				p = "1"
+			}
+			fetchedPages = append(fetchedPages, p)
+			hasMore := p != "10"
+			body := fmt.Sprintf(`{"has_more":%v,"items":[{"id":"item-%s"}]}`, hasMore, p)
+			return acquisition.Response{
+				Body:    body,
+				Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+			}, nil
+		}}, nil
+	}
+	client, err := fetchgov.NewSafeClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// Simulate MySQL checkpoint_json persistence (nil -> "", non-nil -> JSON string -> decoded map).
+	var checkpointJSON string
+	hooks := &engine.CheckpointHooks{
+		Get: func(context.Context) (any, error) {
+			if checkpointJSON == "" {
+				return nil, nil
+			}
+			var v any
+			if err := json.Unmarshal([]byte(checkpointJSON), &v); err != nil {
+				return nil, err
+			}
+			return v, nil
+		},
+		Save: func(_ context.Context, next any, _ []map[string]any, _ []acquisition.Response) error {
+			if next == nil {
+				checkpointJSON = ""
+				return nil
+			}
+			raw, err := json.Marshal(next)
+			if err != nil {
+				return err
+			}
+			checkpointJSON = string(raw)
+			return nil
+		},
+	}
+
+	spec := APISpec{
+		URLTemplate:    "https://api.example.com/list",
+		Method:         http.MethodGet,
+		ItemsPath:      "/items",
+		FieldMapping:   map[string]string{"id": "/id"},
+		Pagination:     "page",
+		PageParam:      "page",
+		NextCursorPath: "/has_more",
+		MaxPages:       12,
+	}
+
+	if _, _, err := ExecuteHTTPAPI(context.Background(), client, spec, nil, "", 0, hooks); err != nil {
+		t.Fatalf("first run failed: %v", err)
+	}
+	if len(fetchedPages) != 10 {
+		t.Fatalf("expected 10 pages on first run, got %d (%v)", len(fetchedPages), fetchedPages)
+	}
+	// Simulate crash after page 10 cp.Save committed, before CompleteCrawlTask.
+	fetchedPages = nil
+	resumedRows, _, err := ExecuteHTTPAPI(context.Background(), client, spec, nil, "", 0, hooks)
+	if err != nil {
+		t.Fatalf("resume run failed: %v", err)
+	}
+	if len(fetchedPages) != 0 || len(resumedRows) != 0 {
+		t.Fatalf("expected 0 refetched pages after last-page checkpoint (checkpoint_json=%q), got %d refetches: %v", checkpointJSON, len(fetchedPages), fetchedPages)
+	}
+
+	// Single-page pagination="none" must still save nil cursor.
+	checkpointJSON = ""
+	noneSpec := APISpec{
+		URLTemplate:  "https://api.example.com/single",
+		Method:       http.MethodGet,
+		ItemsPath:    "/items",
+		FieldMapping: map[string]string{"id": "/id"},
+		Pagination:   "none",
+	}
+	fetchedPages = nil
+	if _, _, err := ExecuteHTTPAPI(context.Background(), client, noneSpec, nil, "", 0, hooks); err != nil {
+		t.Fatalf("single-page run failed: %v", err)
+	}
+	if checkpointJSON != "" {
+		t.Fatalf("expected empty checkpoint_json for pagination=none, got %q", checkpointJSON)
+	}
+
+	// validateAPITrial on a paginated API whose page 1 already has has_more=false must return NextCursor=nil.
+	cfg1 := fetchgov.DefaultConfig()
+	cfg1.RespectRobots = false
+	cfg1.RequesterFactory = func(acquisition.Policy) (fetchgov.Requester, error) {
+		return &apiStubRequester{fn: func(_ context.Context, opts acquisition.RequestOptions) (acquisition.Response, error) {
+			return acquisition.Response{
+				Body:    `{"has_more":false,"items":[{"id":"only-1"}]}`,
+				Receipt: acquisition.Receipt{URL: opts.URL, Status: 200, Headers: map[string]string{"content-type": "application/json"}},
+			}, nil
+		}}, nil
+	}
+	c1, err := fetchgov.NewSafeClient(cfg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	svc := &Service{SafeClient: c1}
+	_, schema, err := contract.NormalizeOutputSchema(json.RawMessage(`{"entity_keys":["id"],"min_rows":1,"fields":[{"name":"id","type":"string","required":true}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := svc.validateAPITrial(context.Background(), spec, nil, "", schema, false, "", nil)
+	if err != nil || outcome.NextCursor != nil || len(outcome.Rows) != 1 {
+		t.Fatalf("expected trial NextCursor=nil when page 1 has_more=false, got %+v err=%v", outcome, err)
+	}
+}
+
 func TestCheckpointHubAuthAndHandlers(t *testing.T) {
 	hub := NewCheckpointHub()
 	unreg := hub.Register("42", "tok-secret", &engine.CheckpointHooks{
