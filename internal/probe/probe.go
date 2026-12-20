@@ -22,10 +22,13 @@ import (
 const CompactLuaContract = `Sandbox globals: TARGET_URL (string), PARAMS (table).
 Functions:
 - http_request({url=..., method="GET", headers={...}, body="..."}) -> {ok, status, final_url, body, headers, error?}
-- http_render(url[, wait_selector]) -> html, err (optional CDP sidecar; use only for dynamic SPA shells)
+  error can be a table, not a string: convert it before concatenation.
+  Cookie is stripped from custom headers by credential scope; use the shared cookie jar (hit the site root first) or an auth_profile.
+- http_render(url[, wait_selector]) -> html, err (CDP sidecar; raw rendered DOM, often MBs - SPA shells only)
 - json_decode(str) -> table | feed_parse(xml) -> {{id,title,link,published,summary,author,categories}}
-- html_select(html, item_css, {field="css"|"css@attr"|"@attr"}) -> {rows} (scoped per container; avoids misaligned arrays)
-- html_find(html, css) | html_find_all(html, css) | html_attr_all(html, css, attr) | clean_text(str) | url_resolve(base, rel)
+- html_select(html, item_css, {field="css"|"css@attr"|"@attr"}) -> ARRAY of row tables (iterate with ipairs; no .rows field)
+- html_find(html, css) | html_find_all(html, css) | html_attr_all(html, css, attr) | clean_text(str) | url_resolve(base, rel) | urlencode(str)
+  urlencode is required whenever a value is concatenated into a request URL; an unencoded space breaks it and multi-word searches return 0 rows.
 - checkpoint.get() -> cursor_table|nil | checkpoint.save(cursor_table|nil, records_array) (<=200 items/call)
 Provenance: single-page fetches bind _capture_ref/_source_url automatically; multi-page loops auto-bind per checkpoint.save page (or set source_url=res.final_url per item when combining multiple URLs).
 Return: return true, {items=records}`

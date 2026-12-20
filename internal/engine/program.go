@@ -196,6 +196,7 @@ func RunProgramWithExecutionHooks(parent context.Context, in ProgramRequest, lim
 		"json_encode":        JSONEncode,
 		"url_resolve":        URLResolve,
 		"url_query_value":    URLQueryValue,
+		"urlencode":          URLEncode,
 		"sleep_ms":           SleepMS,
 	} {
 		L.SetGlobal(name, L.NewFunction(fn))

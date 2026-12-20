@@ -104,6 +104,7 @@ func (b ConnectorBackend) Probe(ctx context.Context, in ProbeInput) (ProbeOutput
 
 type DeployInput struct {
 	SourceID     string             `json:"source_id" jsonschema:"Unique connector ID, e.g. 'github_releases' or 'macro_indicators'."`
+	Kind         string             `json:"kind,omitempty" jsonschema:"Connector kind: 'data' (fixed dataset) or 'discovery' (parameterized source finder for unknown targets; allows empty results). Defaults to data."`
 	Executor     string             `json:"executor,omitempty" jsonschema:"Execution engine: 'http_api' or 'lua_sandbox' (auto-inferred from api_spec/lua_code if omitted)."`
 	Description  string             `json:"description,omitempty" jsonschema:"Short human-readable description of what this connector collects."`
 	TargetURL    string             `json:"target_url,omitempty" jsonschema:"Target URL for lua_sandbox (or concrete probed URL for probe_ref; optional when api_spec.url_template + params expands to the probed URL)."`
@@ -151,14 +152,16 @@ func (b ConnectorBackend) Deploy(ctx context.Context, in DeployInput) (Execution
 		return ExecutionOutput{}, err
 	}
 	out, err := b.DeployAndRun(ctx, DeployAndRunInput{
-		SourceID: in.SourceID, Executor: in.Executor, Description: in.Description, TargetURL: in.TargetURL, SpecOrCode: in.LuaCode,
+		SourceID: in.SourceID, Kind: in.Kind, Executor: in.Executor, Description: in.Description, TargetURL: in.TargetURL, SpecOrCode: in.LuaCode,
 		APISpec: in.APISpec, InputSchema: in.InputSchema, OutputSchema: in.OutputSchema, Params: in.Params,
 		AuthProfile: in.AuthProfile, DryRun: dryRun, UseTrial: true, ProbeRef: in.ProbeRef,
 		WaitMS: wait, RollbackTo: in.RollbackTo,
 	})
 	if err != nil {
 		var tf *ToolFailure
-		if errors.As(err, &tf) {
+		// Only fill in the generic checklist when the failure did not already
+		// carry code-specific guidance (e.g. deployRecovery for SILENT_EMPTY_RESULT).
+		if errors.As(err, &tf) && len(tf.RecoverySteps) == 0 {
 			tf.RecoverySteps = defaultRecovery["gorelay_deploy"]
 		}
 		return out, err
@@ -172,6 +175,7 @@ func (b ConnectorBackend) Deploy(ctx context.Context, in DeployInput) (Execution
 type StatusInput struct {
 	Domain      string `json:"domain,omitempty" jsonschema:"Filter connectors by exact hostname, e.g. api.github.com."`
 	Keyword     string `json:"keyword,omitempty" jsonschema:"Substring filter across source_id, description, and url_pattern."`
+	Kind        string `json:"kind,omitempty" jsonschema:"Filter by connector kind: 'data' (fixed dataset) or 'discovery' (parameterized source finder)."`
 	SourceID    string `json:"source_id,omitempty" jsonschema:"Inspect a specific connector by source_id."`
 	JobID       uint64 `json:"job_id,omitempty" jsonschema:"Poll the status of a specific job_id."`
 	Cursor      string `json:"cursor,omitempty" jsonschema:"Pagination cursor from a previous connector list response."`
@@ -194,7 +198,7 @@ func (b ConnectorBackend) Status(ctx context.Context, in StatusInput) (StatusOut
 		return StatusOutput{JobProgress: &progress}, err
 	}
 	page, err := b.Service.ListSources(ctx, connector.ListSourcesInput{
-		SourceID: in.SourceID, Domain: in.Domain, Keyword: in.Keyword, Cursor: in.Cursor, FreshnessTTLSec: 3600,
+		SourceID: in.SourceID, Kind: in.Kind, Domain: in.Domain, Keyword: in.Keyword, Cursor: in.Cursor, FreshnessTTLSec: 3600,
 	})
 	return StatusOutput{ListSourcesPage: &page, AuthProfiles: b.Service.AuthorizedAuthProfiles(ctx)}, err
 }

@@ -14,6 +14,25 @@ import (
 	"gorelay/internal/probe"
 )
 
+// deployRecovery tailors guidance to the observed drift code instead of
+// emitting one generic checklist for every deploy failure.
+func deployRecovery(drift *pipeline.DriftDiagnosis) []string {
+	if drift != nil {
+		switch drift.Code {
+		case "SILENT_EMPTY_RESULT":
+			return []string{
+				"The connector executed but matched 0 rows. Verify item_css and the per-field CSS selectors against the live page, and confirm the response was real content rather than a soft block or challenge page.",
+				"If empty results are legitimate for this source, set output_schema.min_rows=0 so an empty run is accepted instead of failing the trial.",
+			}
+		case "ROW_COUNT_BELOW_BASELINE":
+			return []string{
+				"Fewer rows than output_schema.min_rows. Either lower min_rows to the observed row count or widen the selector/params so more items match.",
+			}
+		}
+	}
+	return defaultRecovery["gorelay_deploy_and_run"]
+}
+
 func toPipelineQuery(in *RecordQueryInput) (*pipeline.RecordQuery, error) {
 	if in == nil {
 		return nil, nil
@@ -209,7 +228,7 @@ func (b ConnectorBackend) DeployAndRun(ctx context.Context, in DeployAndRunInput
 		return res, &ToolFailure{
 			Code:          "DEPLOY_FAILED",
 			Message:       err.Error(),
-			RecoverySteps: defaultRecovery["gorelay_deploy_and_run"],
+			RecoverySteps: deployRecovery(res.Drift),
 			Details:       details,
 		}
 	}
@@ -341,7 +360,10 @@ func governanceFailure(ge *fetchgov.GovernanceError, hasBrowser bool, useBrowser
 	case fetchgov.ErrCodeRobotsDisallowed:
 		steps = []string{"Respect robots.txt; do not fetch disallowed paths."}
 	case fetchgov.ErrCodeSSRFBlocked:
-		steps = []string{"Only public HTTP(S) URLs are allowed; private, loopback, and metadata addresses are blocked."}
+		steps = []string{
+			"Only public HTTP(S) URLs are allowed; private, loopback, and metadata addresses are blocked.",
+			"If a public hostname resolved to a private or Fake-IP address (fake-ip DNS under TUN/transparent proxy), point GORELAY_DOH_ENDPOINTS at IP-literal DoH endpoints that return real A records, e.g. https://8.8.8.8/resolve,https://1.1.1.1/dns-query. Avoid resolvers that answer with poisoned public IPs (observed: 223.5.5.5), because a poisoned answer is accepted and cached as if it were valid.",
+		}
 	case fetchgov.ErrCodeContentTypeRejected:
 		steps = []string{"This URL returned a non-text binary format (such as PDF or archive). Find an HTML, JSON, RSS/Atom, or plain-text alternative URL on the same site."}
 	case fetchgov.ErrCodeAuthRequired, fetchgov.ErrCodeChallengeBlocked:
